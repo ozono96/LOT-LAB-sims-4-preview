@@ -2,6 +2,15 @@ name: Publicar web de pruebas
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Etiqueta de la Release que contiene la exportación"
+        required: true
+        type: string
+      expected_sha256:
+        description: "SHA-256 esperado del archivo lotlab-preview.zip"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -16,8 +25,76 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Descargar exportación
-        uses: actions/checkout@v4
+      - name: Descargar paquete de la Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/release-pkg
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "lotlab-preview.zip" \
+            --pattern "lotlab-preview.sha256" \
+            --dir /tmp/release-pkg
+          test -s /tmp/release-pkg/lotlab-preview.zip
+          test -s /tmp/release-pkg/lotlab-preview.sha256
+
+      - name: Verificar integridad SHA-256
+        env:
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
+        working-directory: /tmp/release-pkg
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA256="$(sha256sum lotlab-preview.zip | cut -d ' ' -f 1)"
+          ASSET_SHA256="$(awk 'NR==1 {print $1}' lotlab-preview.sha256)"
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "::error::El SHA-256 del ZIP no coincide con el valor esperado."
+            exit 1
+          fi
+          if [ "$ACTUAL_SHA256" != "$ASSET_SHA256" ]; then
+            echo "::error::El ZIP no coincide con el archivo de checksum de la Release."
+            exit 1
+          fi
+          echo "SHA-256 verificado: $ACTUAL_SHA256"
+
+      - name: Validar y extraer exportación
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import stat
+          import zipfile
+          from pathlib import PurePosixPath
+
+          archive = "/tmp/release-pkg/lotlab-preview.zip"
+          forbidden = {"editor-local", "servidor-local", ".git"}
+          with zipfile.ZipFile(archive) as z:
+              for info in z.infolist():
+                  name = info.filename
+                  path = PurePosixPath(name)
+                  if path.is_absolute() or ".." in path.parts or not path.parts:
+                      raise SystemExit(f"Ruta insegura en ZIP: {name}")
+                  if any(part in forbidden for part in path.parts):
+                      raise SystemExit(f"Carpeta privada detectada: {name}")
+                  if any(part.lower() == ".env" or part.lower().startswith(".env.") for part in path.parts):
+                      raise SystemExit(f"Archivo de entorno detectado: {name}")
+                  mode = info.external_attr >> 16
+                  if stat.S_ISLNK(mode):
+                      raise SystemExit(f"Enlace simbólico no permitido: {name}")
+              bad = z.testzip()
+              if bad:
+                  raise SystemExit(f"CRC incorrecto en: {bad}")
+              z.extractall("_site")
+          PY
+          test -s _site/index.html
+          if find _site -type d \( -name editor-local -o -name servidor-local -o -name .git \) -print -quit | grep -q .; then
+            echo "::error::Se ha detectado una carpeta privada en el sitio."
+            exit 1
+          fi
+          if find _site -type f \( -name '.env' -o -name '.env.*' \) -print -quit | grep -q .; then
+            echo "::error::Se ha detectado un archivo de entorno en el sitio."
+            exit 1
+          fi
 
       - name: Configurar GitHub Pages
         uses: actions/configure-pages@v5
@@ -25,7 +102,7 @@ jobs:
       - name: Preparar archivos estáticos
         uses: actions/upload-pages-artifact@v3
         with:
-          path: .
+          path: _site
 
   deploy:
     environment:
