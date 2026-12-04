@@ -146,10 +146,7 @@ jobs:
           for i in $(seq 1 $MAX_INTENTOS); do
             RESP=$(curl -fsS -H "Cache-Control: no-cache" -H "Pragma: no-cache" "$MANIFEST_URL" || true)
                        SERVED_ID=$(printf '%s' "$RESP" | python3 -c 'import sys, json; d = sys.stdin.read(); print(json.loads(d).get("technicalBuildId", "") if d.strip() else "")' || true)
-try:
-    print(json.load(sys.stdin).get("technicalBuildId", ""))
-except Exception:
-    print("")')
+
             echo "Intento $i/$MAX_INTENTOS: esperado=$EXPECTED_BUILD_ID | servido=$SERVED_ID"
             if [ -n "$EXPECTED_BUILD_ID" ] && [ "$SERVED_ID" = "$EXPECTED_BUILD_ID" ]; then
               echo "OK: Fastly / GitHub Pages ya sirve la nueva publicación ($EXPECTED_BUILD_ID)."
