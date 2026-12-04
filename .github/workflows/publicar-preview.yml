@@ -1,15 +1,74 @@
-name: Publicar web de pruebas
+/**
+ * LOT-LAB — Publicador GitHub mediante GitHub Releases + Actions (Pages)
+ * Sin dependencia de Git instalado localmente.
+ * Credenciales almacenadas exclusivamente en servidor-local/github-credentials.local.json (o env GITHUB_TOKEN).
+ */
+"use strict";
+
+const fs = require("fs");
+const path = require("path");
+const os = require("os");
+const https = require("https");
+const zlib = require("zlib");
+const crypto = require("crypto");
+const webExporter = require("./web-exporter.js");
+const zipUtils = require("./zip-utils.js");
+
+const CREDENTIALS_FILE = path.join(__dirname, "github-credentials.local.json");
+const HISTORY_FILE = path.join(__dirname, "github-publish-history.json");
+const DIAG_LOG_FILE = path.join(__dirname, "github-publish-diagnostics.log");
+const OFFICIAL_VERSION_CACHE_FILE = path.join(__dirname, "github-official-version-cache.json");
+const OFFICIAL_INVENTORY_CACHE_FILE = path.join(__dirname, "github-official-inventory-cache.json");
+
+const REPOS = {
+  preview: {
+    destino: "preview",
+    owner: "ozono96",
+    repo: "LOT-LAB-sims-4-preview",
+    branch: "main",
+    workflowFile: "publicar-preview.yml",
+    workflowNombre: "Publicar web de pruebas",
+    pagesUrlDefault: "https://ozono96.github.io/LOT-LAB-sims-4-preview/",
+    tagPrefix: "preview",
+    zipAssetName: "lotlab-preview.zip",
+    shaAssetName: "lotlab-preview.sha256",
+    prerelease: true,
+    habilitado: true
+  },
+  produccion: {
+    destino: "produccion",
+    owner: "ozono96",
+    repo: "LOT-LAB-sims-4",
+    branch: "main",
+    workflowFile: "publicar-oficial.yml",
+    workflowNombre: "Publicar web oficial",
+    pagesUrlDefault: "https://ozono96.github.io/LOT-LAB-sims-4/",
+    tagPrefix: "oficial",
+    zipAssetName: "lotlab-oficial.zip",
+    shaAssetName: "lotlab-oficial.sha256",
+    prerelease: false,
+    habilitado: true
+  }
+};
+
+function obtenerConfigDestino(destino = "preview") {
+  const cfg = REPOS[destino];
+  if (!cfg) throw new Error("Destino de publicación inválido: " + destino);
+  return cfg;
+}
+
+const PREVIEW_WORKFLOW_YML = `name: Publicar web de pruebas
 
 on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Etiqueta de la Release que contiene la exportación"
+        description: "Tag de la Release con el paquete ZIP exportado"
         required: true
         type: string
       expected_sha256:
         description: "SHA-256 esperado del archivo lotlab-preview.zip"
-        required: true
+        required: false
         type: string
 
 permissions:
@@ -24,93 +83,1877 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      technical_build_id: \${{ steps.manifest.outputs.technical_build_id }}
     steps:
-      - name: Descargar paquete de la Release
+      - name: Descargar paquete ZIP de la Release
         env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
+          GH_TOKEN: \${{ github.token }}
+          RELEASE_TAG: \${{ inputs.release_tag }}
         run: |
           set -euo pipefail
           mkdir -p /tmp/release-pkg
-          gh release download "$RELEASE_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --pattern "lotlab-preview.zip" \
-            --pattern "lotlab-preview.sha256" \
-            --dir /tmp/release-pkg
+          gh release download "$RELEASE_TAG" -R "\${{ github.repository }}" -p "lotlab-preview.zip" -p "lotlab-preview.sha256" -D /tmp/release-pkg
           test -s /tmp/release-pkg/lotlab-preview.zip
           test -s /tmp/release-pkg/lotlab-preview.sha256
 
       - name: Verificar integridad SHA-256
         env:
-          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
-        working-directory: /tmp/release-pkg
+          EXPECTED_SHA: \${{ inputs.expected_sha256 }}
         run: |
           set -euo pipefail
-          ACTUAL_SHA256="$(sha256sum lotlab-preview.zip | cut -d ' ' -f 1)"
-          ASSET_SHA256="$(awk 'NR==1 {print $1}' lotlab-preview.sha256)"
-          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
-            echo "::error::El SHA-256 del ZIP no coincide con el valor esperado."
+          ACTUAL_SHA=$(sha256sum /tmp/release-pkg/lotlab-preview.zip | awk '{print $1}')
+          echo "SHA-256 real: $ACTUAL_SHA"
+          if [ -n "$EXPECTED_SHA" ] && [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "ERROR: El SHA-256 no coincide con el esperado ($EXPECTED_SHA)"
             exit 1
           fi
-          if [ "$ACTUAL_SHA256" != "$ASSET_SHA256" ]; then
-            echo "::error::El ZIP no coincide con el archivo de checksum de la Release."
-            exit 1
+          if [ -f /tmp/release-pkg/lotlab-preview.sha256 ]; then
+            FILE_SHA=$(awk '{print $1}' /tmp/release-pkg/lotlab-preview.sha256)
+            if [ "$ACTUAL_SHA" != "$FILE_SHA" ]; then
+              echo "ERROR: El SHA-256 no coincide con lotlab-preview.sha256 ($FILE_SHA)"
+              exit 1
+            fi
           fi
-          echo "SHA-256 verificado: $ACTUAL_SHA256"
 
-      - name: Validar y extraer exportación
+      - name: Validar seguridad, estructura y manifiesto
+        id: manifest
         run: |
           set -euo pipefail
+          rm -rf ./_site
+          mkdir -p ./_site
           python3 - <<'PY'
-          import stat
-          import zipfile
-          from pathlib import PurePosixPath
+          import json, os, re, stat, zipfile
+          from pathlib import Path, PurePosixPath
 
           archive = "/tmp/release-pkg/lotlab-preview.zip"
-          forbidden = {"editor-local", "servidor-local", ".git"}
+          forbidden = {"editor-local", "servidor-local", ".git", ".github"}
           with zipfile.ZipFile(archive) as z:
               for info in z.infolist():
                   name = info.filename
-                  path = PurePosixPath(name)
-                  if path.is_absolute() or ".." in path.parts or not path.parts:
+                  p = PurePosixPath(name)
+                  if p.is_absolute() or ".." in p.parts or not p.parts:
                       raise SystemExit(f"Ruta insegura en ZIP: {name}")
-                  if any(part in forbidden for part in path.parts):
+                  if any(part in forbidden for part in p.parts):
                       raise SystemExit(f"Carpeta privada detectada: {name}")
-                  if any(part.lower() == ".env" or part.lower().startswith(".env.") for part in path.parts):
+                  if any(part.lower() == ".env" or part.lower().startswith(".env.") for part in p.parts):
                       raise SystemExit(f"Archivo de entorno detectado: {name}")
-                  mode = info.external_attr >> 16
-                  if stat.S_ISLNK(mode):
+                  if name.endswith((".bat", ".ps1")):
+                      raise SystemExit(f"Script local no publicable detectado: {name}")
+                  if stat.S_ISLNK(info.external_attr >> 16):
                       raise SystemExit(f"Enlace simbólico no permitido: {name}")
               bad = z.testzip()
               if bad:
                   raise SystemExit(f"CRC incorrecto en: {bad}")
-              z.extractall("_site")
+              z.extractall("./_site")
+
+          site = Path("./_site")
+          for req in ["index.html", "404.html", "EXPORT-MANIFEST.json"]:
+              if not (site / req).is_file():
+                  raise SystemExit(f"Falta archivo obligatorio: {req}")
+          for folder in ["css", "js", "data", "img", "font"]:
+              if not (site / folder).is_dir():
+                  raise SystemExit(f"Falta carpeta obligatoria: {folder}")
+
+          manifest = json.loads((site / "EXPORT-MANIFEST.json").read_text("utf-8"))
+          build_id = manifest.get("technicalBuildId")
+          if not build_id or not manifest.get("publicVersion") or not isinstance(manifest.get("hashes"), dict):
+              raise SystemExit("EXPORT-MANIFEST.json incompleto (falta technicalBuildId, publicVersion o hashes)")
+
+          html = (site / "index.html").read_text("utf-8")
+          for m in re.finditer(r'(?:src|href)=["\\']([^"\\']+)["\\']', html, re.I):
+              ref = m.group(1).strip()
+              if not ref or ref.startswith(("http://", "https://", "//", "data:", "blob:", "#", "javascript:", "/web/")):
+                  continue
+              rel = ref.split("#")[0].split("?")[0].lstrip("/")
+              if not (site / rel).exists():
+                  raise SystemExit(f"Referencia rota en index.html: {ref}")
+
+          print(f"Manifiesto verificado: technicalBuildId={build_id}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"technical_build_id={build_id}\\n")
           PY
-          test -s _site/index.html
-          if find _site -type d \( -name editor-local -o -name servidor-local -o -name .git \) -print -quit | grep -q .; then
-            echo "::error::Se ha detectado una carpeta privada en el sitio."
-            exit 1
-          fi
-          if find _site -type f \( -name '.env' -o -name '.env.*' \) -print -quit | grep -q .; then
-            echo "::error::Se ha detectado un archivo de entorno en el sitio."
-            exit 1
-          fi
 
       - name: Configurar GitHub Pages
         uses: actions/configure-pages@v5
 
-      - name: Preparar archivos estáticos
+      - name: Preparar artefacto de Pages
         uses: actions/upload-pages-artifact@v3
         with:
-          path: _site
+          path: ./_site
 
   deploy:
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: \${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     needs: build
     steps:
       - name: Publicar en GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+      - name: Verificar propagación en Fastly / GitHub Pages
+        env:
+          EXPECTED_BUILD_ID: \${{ needs.build.outputs.technical_build_id }}
+          PAGE_URL: \${{ steps.deployment.outputs.page_url }}
+        run: |
+          set -euo pipefail
+          MANIFEST_URL="\${PAGE_URL%/}/EXPORT-MANIFEST.json"
+          MAX_INTENTOS=18
+          ESPERA_SEG=10
+          for i in $(seq 1 $MAX_INTENTOS); do
+            RESP=$(curl -fsS -H "Cache-Control: no-cache" -H "Pragma: no-cache" "$MANIFEST_URL" || true)
+            SERVED_ID=$(printf '%s' "$RESP" | python3 -c 'import sys, json
+try:
+    print(json.load(sys.stdin).get("technicalBuildId", ""))
+except Exception:
+    print("")')
+            echo "Intento $i/$MAX_INTENTOS: esperado=$EXPECTED_BUILD_ID | servido=$SERVED_ID"
+            if [ -n "$EXPECTED_BUILD_ID" ] && [ "$SERVED_ID" = "$EXPECTED_BUILD_ID" ]; then
+              echo "OK: Fastly / GitHub Pages ya sirve la nueva publicación ($EXPECTED_BUILD_ID)."
+              exit 0
+            fi
+            sleep $ESPERA_SEG
+          done
+          echo "::error::Tiempo de espera agotado: Fastly/Pages sigue sin servir technicalBuildId=$EXPECTED_BUILD_ID"
+          exit 1
+`;
+
+const OFICIAL_WORKFLOW_YML = `name: Publicar web oficial
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Etiqueta de la Release oficial (oficial-...)"
+        required: true
+        type: string
+      expected_sha256:
+        description: "SHA-256 esperado de lotlab-oficial.zip"
+        required: true
+        type: string
+      modo:
+        description: "Validar prepara el sitio sin publicarlo; Desplegar publica en Pages"
+        required: true
+        type: choice
+        options:
+          - validar
+          - desplegar
+        default: validar
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages-oficial"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      modo: \${{ inputs.modo }}
+      technical_build_id: \${{ steps.manifest.outputs.technical_build_id }}
+    steps:
+      - name: Comprobar que la Release es oficial
+        env:
+          GH_TOKEN: \${{ github.token }}
+          RELEASE_TAG: \${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          case "$RELEASE_TAG" in
+            oficial-*) ;;
+            *) echo "::error::La etiqueta no tiene el prefijo oficial-."; exit 1 ;;
+          esac
+          IS_PRERELEASE="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq '.isPrerelease')"
+          if [ "$IS_PRERELEASE" != "false" ]; then
+            echo "::error::La Release indicada es prerelease y no se puede publicar en producción."
+            exit 1
+          fi
+
+      - name: Descargar ZIP y checksum de la Release
+        env:
+          GH_TOKEN: \${{ github.token }}
+          RELEASE_TAG: \${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/release-pkg
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "lotlab-oficial.zip" --pattern "lotlab-oficial.sha256" --dir /tmp/release-pkg
+          test -s /tmp/release-pkg/lotlab-oficial.zip
+          test -s /tmp/release-pkg/lotlab-oficial.sha256
+
+      - name: Verificar integridad SHA-256
+        env:
+          EXPECTED_SHA256: \${{ inputs.expected_sha256 }}
+        working-directory: /tmp/release-pkg
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA256="$(sha256sum lotlab-oficial.zip | cut -d ' ' -f 1)"
+          ASSET_SHA256="$(awk 'NR==1 {print $1}' lotlab-oficial.sha256)"
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ] || [ "$ACTUAL_SHA256" != "$ASSET_SHA256" ]; then
+            echo "::error::El SHA-256 del ZIP no coincide."
+            exit 1
+          fi
+
+      - name: Validar exportación oficial y manifiesto
+        id: manifest
+        run: |
+          set -euo pipefail
+          rm -rf _site
+          python3 - <<'PY'
+          import json, os, re, stat, zipfile
+          from pathlib import Path, PurePosixPath
+
+          archive = "/tmp/release-pkg/lotlab-oficial.zip"
+          forbidden = {"editor-local", "servidor-local", ".git", ".github"}
+          with zipfile.ZipFile(archive) as z:
+              for info in z.infolist():
+                  name = info.filename
+                  p = PurePosixPath(name)
+                  if p.is_absolute() or ".." in p.parts or not p.parts:
+                      raise SystemExit(f"Ruta insegura en ZIP: {name}")
+                  if any(part in forbidden for part in p.parts):
+                      raise SystemExit(f"Carpeta privada detectada: {name}")
+                  if any(part.lower() == ".env" or part.lower().startswith(".env.") for part in p.parts):
+                      raise SystemExit(f"Archivo de entorno detectado: {name}")
+                  if name.endswith((".bat", ".ps1")):
+                      raise SystemExit(f"Script local no publicable detectado: {name}")
+                  if stat.S_ISLNK(info.external_attr >> 16):
+                      raise SystemExit(f"Enlace simbólico no permitido: {name}")
+              bad = z.testzip()
+              if bad:
+                  raise SystemExit(f"CRC incorrecto en: {bad}")
+              z.extractall("_site")
+
+          site = Path("_site")
+          for req in ["index.html", "404.html", "EXPORT-MANIFEST.json"]:
+              if not (site / req).is_file():
+                  raise SystemExit(f"Falta archivo obligatorio: {req}")
+          for folder in ["css", "js", "data", "img", "font"]:
+              if not (site / folder).is_dir():
+                  raise SystemExit(f"Falta carpeta obligatoria: {folder}")
+
+          manifest = json.loads((site / "EXPORT-MANIFEST.json").read_text("utf-8"))
+          build_id = manifest.get("technicalBuildId")
+          if not build_id or not manifest.get("publicVersion") or not isinstance(manifest.get("hashes"), dict):
+              raise SystemExit("EXPORT-MANIFEST.json incompleto")
+
+          html = (site / "index.html").read_text("utf-8")
+          for m in re.finditer(r'(?:src|href)=["\\']([^"\\']+)["\\']', html, re.I):
+              ref = m.group(1).strip()
+              if not ref or ref.startswith(("http://", "https://", "//", "data:", "blob:", "#", "javascript:", "/web/")):
+                  continue
+              rel = ref.split("#")[0].split("?")[0].lstrip("/")
+              if not (site / rel).exists():
+                  raise SystemExit(f"Referencia rota en index.html: {ref}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"technical_build_id={build_id}\\n")
+          PY
+
+      - name: Configurar GitHub Pages
+        if: inputs.modo == 'desplegar'
+        uses: actions/configure-pages@v5
+
+      - name: Subir artefacto de Pages
+        if: inputs.modo == 'desplegar'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    if: inputs.modo == 'desplegar'
+    environment:
+      name: github-pages
+      url: \${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Publicar en GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      - name: Verificar propagación en Fastly / GitHub Pages
+        env:
+          EXPECTED_BUILD_ID: \${{ needs.build.outputs.technical_build_id }}
+          PAGE_URL: \${{ steps.deployment.outputs.page_url }}
+        run: |
+          set -euo pipefail
+          MANIFEST_URL="\${PAGE_URL%/}/EXPORT-MANIFEST.json"
+          MAX_INTENTOS=18
+          ESPERA_SEG=10
+          for i in $(seq 1 $MAX_INTENTOS); do
+            RESP=$(curl -fsS -H "Cache-Control: no-cache" -H "Pragma: no-cache" "$MANIFEST_URL" || true)
+            SERVED_ID=$(printf '%s' "$RESP" | python3 -c 'import sys, json
+try:
+    print(json.load(sys.stdin).get("technicalBuildId", ""))
+except Exception:
+    print("")')
+            echo "Intento $i/$MAX_INTENTOS: esperado=$EXPECTED_BUILD_ID | servido=$SERVED_ID"
+            if [ -n "$EXPECTED_BUILD_ID" ] && [ "$SERVED_ID" = "$EXPECTED_BUILD_ID" ]; then
+              echo "OK: Fastly / GitHub Pages ya sirve la nueva publicación ($EXPECTED_BUILD_ID)."
+              exit 0
+            fi
+            sleep $ESPERA_SEG
+          done
+          echo "::error::Tiempo de espera agotado: Fastly/Pages sigue sin servir technicalBuildId=$EXPECTED_BUILD_ID"
+          exit 1
+`;
+
+function obtenerToken() {
+  if (process.env.GITHUB_TOKEN && String(process.env.GITHUB_TOKEN).trim()) {
+    return String(process.env.GITHUB_TOKEN).trim();
+  }
+  try {
+    if (fs.existsSync(CREDENTIALS_FILE)) {
+      const data = JSON.parse(fs.readFileSync(CREDENTIALS_FILE, "utf8"));
+      if (data && data.token && String(data.token).trim()) {
+        return String(data.token).trim();
+      }
+    }
+  } catch (_) { }
+  return "";
+}
+
+function guardarToken(token) {
+  const clean = String(token || "").trim();
+  if (!clean) {
+    if (fs.existsSync(CREDENTIALS_FILE)) fs.unlinkSync(CREDENTIALS_FILE);
+    return { configurado: false };
+  }
+  const tmp = CREDENTIALS_FILE + ".tmp-" + Date.now();
+  fs.writeFileSync(tmp, JSON.stringify({ token: clean, actualizadoEn: new Date().toISOString() }, null, 2), "utf8");
+  fs.renameSync(tmp, CREDENTIALS_FILE);
+  return { configurado: true };
+}
+
+function leerHistorialPublicaciones() {
+  try {
+    if (fs.existsSync(HISTORY_FILE)) {
+      const data = JSON.parse(fs.readFileSync(HISTORY_FILE, "utf8"));
+      if (Array.isArray(data)) return data;
+    }
+  } catch (_) { }
+  return [];
+}
+
+function guardarHistorialPublicaciones(lista) {
+  const tmp = HISTORY_FILE + ".tmp-" + Date.now();
+  fs.writeFileSync(tmp, JSON.stringify(lista, null, 2), "utf8");
+  fs.renameSync(tmp, HISTORY_FILE);
+}
+
+function registrarDiagnostico(evento) {
+  try {
+    const entry = Object.assign({ ts: new Date().toISOString() }, evento);
+    fs.appendFileSync(DIAG_LOG_FILE, JSON.stringify(entry) + "\n", "utf8");
+  } catch (_) { }
+}
+
+let _requestFn = null;
+function setRequestHandlerForTest(fn) {
+  _requestFn = fn;
+}
+
+function ghRequest(method, apiPath, bodyObj = null, tokenOverride = null, intento = 0, opciones = {}) {
+  if (_requestFn) return _requestFn(method, apiPath, bodyObj, tokenOverride, intento, opciones);
+  const token = tokenOverride || obtenerToken();
+  const hostname = opciones.hostname || "api.github.com";
+  const isBinary = Buffer.isBuffer(bodyObj);
+
+  return new Promise((resolve, reject) => {
+    const payload = isBinary ? bodyObj : (bodyObj !== null ? JSON.stringify(bodyObj) : null);
+    const headers = {
+      "User-Agent": "LOT-LAB-CMS-Local/1.0",
+      "Accept": "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28"
+    };
+    if (token) headers["Authorization"] = `Bearer ${token}`;
+    if (payload !== null) {
+      headers["Content-Type"] = opciones.contentType || (isBinary ? "application/octet-stream" : "application/json");
+      headers["Content-Length"] = Buffer.isBuffer(payload) ? payload.length : Buffer.byteLength(payload);
+    }
+
+    const req = https.request({
+      hostname,
+      path: apiPath,
+      method,
+      headers,
+      timeout: opciones.timeoutMs || 120000
+    }, (res) => {
+      const chunks = [];
+      res.on("data", c => chunks.push(c));
+      res.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8");
+        let parsed = null;
+        try { parsed = raw ? JSON.parse(raw) : {}; } catch { parsed = { raw }; }
+
+        const msg = (parsed && parsed.message) ? parsed.message : `HTTP ${res.statusCode}`;
+        const rateHeaders = {
+          retryAfter: res.headers["retry-after"] || null,
+          rateLimitRemaining: res.headers["x-ratelimit-remaining"] ?? null,
+          rateLimitReset: res.headers["x-ratelimit-reset"] || null
+        };
+
+        const esRetryable = (res.statusCode === 429 || res.statusCode >= 500) && intento < 3;
+        if (esRetryable) {
+          const waitSec = parseInt(rateHeaders.retryAfter || "0", 10) || (2 * Math.pow(2, intento));
+          registrarDiagnostico({
+            operacion: `${method} ${hostname}${apiPath} (reintento ${intento + 1}/3)`,
+            status: res.statusCode,
+            mensaje: msg,
+            rateHeaders
+          });
+          setTimeout(() => {
+            ghRequest(method, apiPath, bodyObj, tokenOverride, intento + 1, opciones).then(resolve).catch(reject);
+          }, Math.min(waitSec, 30) * 1000);
+          return;
+        }
+
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          resolve({ status: res.statusCode, data: parsed, headers: res.headers });
+        } else {
+          const err = new Error(`GitHub API ${res.statusCode}: ${msg}`);
+          err.status = res.statusCode;
+          err.details = parsed;
+          err.rateHeaders = rateHeaders;
+          reject(err);
+        }
+      });
+    });
+
+    req.on("timeout", () => {
+      req.destroy(new Error(`Tiempo de espera agotado conectando con ${hostname}`));
+    });
+    req.on("error", (err) => {
+      if (intento < 2) {
+        setTimeout(() => {
+          ghRequest(method, apiPath, bodyObj, tokenOverride, intento + 1, opciones).then(resolve).catch(reject);
+        }, 1500 * (intento + 1));
+      } else {
+        reject(err);
+      }
+    });
+
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
+// ─── Constructor ZIP estándar delegado en zip-utils.js ───
+async function crearZipExportacion(sourceDir, outZipPath, opts = {}) {
+  return zipUtils.crearZipDesdeCarpeta(sourceDir, outZipPath, opts);
+}
+
+async function comprobarConexion() {
+  const token = obtenerToken();
+  if (!token) {
+    return {
+      ok: false,
+      autenticado: false,
+      error: "No hay token de GitHub configurado en el servidor local.",
+      instrucciones: {
+        tipo: "Fine-grained Personal Access Token (GitHub)",
+        repositorios: [
+          "ozono96/LOT-LAB-sims-4-preview (pruebas)",
+          "ozono96/LOT-LAB-sims-4 (solo cuando apruebes publicación oficial)"
+        ],
+        permisosMinimos: [
+          "Contents: Read and write",
+          "Actions: Read and write",
+          "Metadata: Read-only (obligatorio por defecto)",
+          "Pages: Read-only (opcional para consultar URL de despliegue)"
+        ]
+      }
+    };
+  }
+
+  try {
+    const userRes = await ghRequest("GET", "/user", null, token);
+    const { owner, repo, workflowFile, branch, pagesUrlDefault } = REPOS.preview;
+    const repoPrev = await ghRequest("GET", `/repos/${owner}/${repo}`, null, token);
+
+    let workflowExiste = false;
+    let workflowActualizado = false;
+    try {
+      const wfRes = await ghRequest("GET", `/repos/${owner}/${repo}/contents/.github/workflows/${workflowFile}`, null, token);
+      workflowExiste = true;
+      if (wfRes.data && wfRes.data.content) {
+        const remoteYml = Buffer.from(wfRes.data.content, "base64").toString("utf8");
+        workflowActualizado = remoteYml.includes("release_tag") && remoteYml.includes("gh release download");
+      }
+    } catch (_) { }
+
+    let pagesUrl = pagesUrlDefault;
+    try {
+      const pRes = await ghRequest("GET", `/repos/${owner}/${repo}/pages`, null, token);
+      if (pRes.data && pRes.data.html_url) pagesUrl = pRes.data.html_url;
+    } catch (_) { }
+
+    let pagesUrlOficial = REPOS.produccion.pagesUrlDefault;
+    let workflowOficialDisponible = false;
+    try {
+      await ghRequest("GET", `/repos/${REPOS.produccion.owner}/${REPOS.produccion.repo}/actions/workflows/${REPOS.produccion.workflowFile}`, null, token);
+      workflowOficialDisponible = true;
+    } catch (_) { }
+    try {
+      const pOfc = await ghRequest("GET", `/repos/${REPOS.produccion.owner}/${REPOS.produccion.repo}/pages`, null, token);
+      if (pOfc.data && pOfc.data.html_url) pagesUrlOficial = pOfc.data.html_url;
+    } catch (_) { }
+
+    return {
+      ok: true,
+      autenticado: true,
+      usuario: userRes.data.login,
+      permisosPreview: repoPrev.data.permissions || {},
+      repositorioPreview: `${owner}/${repo}`,
+      ramaPreview: branch,
+      workflowDisponible: workflowExiste,
+      workflowActualizado,
+      pagesUrl,
+      repositorioProduccion: `${REPOS.produccion.owner}/${REPOS.produccion.repo}`,
+      produccionHabilitada: Boolean(REPOS.produccion.habilitado),
+      workflowOficialDisponible,
+      pagesUrlOficial
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      autenticado: false,
+      error: err.message
+    };
+  }
+}
+
+async function sincronizarWorkflowPreview() {
+  const { owner, repo, branch, workflowFile } = REPOS.preview;
+  const apiPath = `/repos/${owner}/${repo}/contents/.github/workflows/${workflowFile}`;
+  let shaActual = null;
+  try {
+    const cur = await ghRequest("GET", apiPath);
+    shaActual = cur.data && cur.data.sha ? cur.data.sha : null;
+  } catch (_) { }
+
+  const body = {
+    message: "Actualizar workflow Publicar web de pruebas (Release + Pages)",
+    content: Buffer.from(PREVIEW_WORKFLOW_YML, "utf8").toString("base64"),
+    branch
+  };
+  if (shaActual) body.sha = shaActual;
+  const res = await ghRequest("PUT", apiPath, body);
+  return { ok: true, commitSha: res.data?.commit?.sha || null };
+}
+
+function validarYRecogerCarpetaWeb(rutaCarpeta, opts = {}) {
+  const onProgress = typeof opts.onProgress === "function" ? opts.onProgress : null;
+  const isCancelled = typeof opts.isCancelled === "function" ? opts.isCancelled : () => false;
+  if (!rutaCarpeta || !fs.existsSync(rutaCarpeta)) {
+    throw new Error(`La carpeta seleccionada no existe: ${rutaCarpeta || "—"}`);
+  }
+  const st = fs.statSync(rutaCarpeta);
+  if (!st.isDirectory()) {
+    throw new Error(`La ruta seleccionada no es una carpeta: ${rutaCarpeta}`);
+  }
+  const raiz = webExporter.encontrarRaizWebEnDirectorio(rutaCarpeta, 3);
+  if (!raiz) {
+    throw new Error(`No se encontró index.html en la carpeta seleccionada ni en sus subdirectorios inmediatos: ${rutaCarpeta}`);
+  }
+  const raizReal = fs.realpathSync(raiz);
+  if (!fs.existsSync(path.join(raizReal, "index.html")) || !fs.existsSync(path.join(raizReal, "404.html"))) {
+    const faltan = [!fs.existsSync(path.join(raizReal, "index.html")) ? "index.html" : null, !fs.existsSync(path.join(raizReal, "404.html")) ? "404.html" : null].filter(Boolean);
+    throw new Error(`La carpeta no contiene los archivos esenciales requeridos: ${faltan.join(", ")}.`);
+  }
+  const requeridos = ["css", "js", "data", "img", "font"];
+  const faltantes = requeridos.filter(d => !fs.existsSync(path.join(raizReal, d)) || !fs.statSync(path.join(raizReal, d)).isDirectory());
+  if (faltantes.length > 0) {
+    throw new Error(`La carpeta no contiene una web LOT-LAB válida (faltan directorios: ${faltantes.join(", ")}).`);
+  }
+
+  const archivos = [];
+  const informeLimpieza = {
+    totalOrigen: 0,
+    incluidosCount: 0,
+    excluidosCmsCount: 0,
+    excluidosPrivadosCount: 0,
+    desconocidosCount: 0,
+    incluidos: [],
+    excluidosCms: [],
+    excluidosPrivados: [],
+    desconocidos: []
+  };
+
+  function walk(dir) {
+    if (isCancelled()) throw new Error("PREVISUALIZACION_CANCELADA");
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (isCancelled()) throw new Error("PREVISUALIZACION_CANCELADA");
+      const full = path.join(dir, entry.name);
+      if (entry.isSymbolicLink()) {
+        throw new Error(`Enlace simbólico no permitido en la carpeta origen: ${entry.name}`);
+      }
+      const real = fs.realpathSync(full);
+      if (!real.startsWith(raizReal + path.sep) && real !== raizReal) {
+        throw new Error(`Archivo fuera de la carpeta raíz detectado: ${entry.name}`);
+      }
+      const rel = path.relative(raizReal, real).replace(/\\/g, "/");
+      if (entry.isDirectory()) {
+        walk(real);
+      } else if (entry.isFile()) {
+        informeLimpieza.totalOrigen++;
+        if (onProgress && informeLimpieza.totalOrigen % 250 === 0) {
+          onProgress(informeLimpieza.totalOrigen, rel);
+        }
+        const clf = zipUtils.clasificarArchivoOrigen(rel);
+        if (clf.categoria === "privado_sensible") {
+          informeLimpieza.excluidosPrivadosCount++;
+          informeLimpieza.excluidosPrivados.push({ ruta: rel, motivo: clf.motivo });
+          continue;
+        }
+        if (clf.categoria === "interno_cms") {
+          informeLimpieza.excluidosCmsCount++;
+          informeLimpieza.excluidosCms.push({ ruta: rel, motivo: clf.motivo });
+          continue;
+        }
+        if (clf.categoria === "desconocido") {
+          informeLimpieza.desconocidosCount++;
+          informeLimpieza.desconocidos.push({ ruta: rel, motivo: clf.motivo });
+          continue;
+        }
+        const fStat = fs.statSync(real);
+        archivos.push({ rel, full: real });
+        informeLimpieza.incluidosCount++;
+        informeLimpieza.incluidos.push({ ruta: rel, tamano: fStat.size });
+      }
+    }
+  }
+  walk(raizReal);
+
+  if (archivos.length === 0) {
+    throw new Error("No se encontraron archivos públicos válidos en la carpeta seleccionada.");
+  }
+
+  let versionIdentificada = null;
+  let fecha = st.mtime.toISOString();
+  const manifestPath = path.join(raizReal, "EXPORT-MANIFEST.json");
+  if (fs.existsSync(manifestPath)) {
+    try {
+      const m = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      if (m.versionCompleta) versionIdentificada = String(m.versionCompleta);
+      if (m.fechaExportacion) fecha = m.fechaExportacion;
+    } catch (_) {}
+  }
+  if (!versionIdentificada && fs.existsSync(path.join(raizReal, "js", "config.js"))) {
+    versionIdentificada = zipUtils.parsearVersionDesdeConfigJs(fs.readFileSync(path.join(raizReal, "js", "config.js"), "utf8"));
+  }
+
+  return {
+    raizReal,
+    archivos,
+    informeLimpieza,
+    bloqueadoPorRevision: informeLimpieza.desconocidosCount > 0,
+    versionIdentificada,
+    fecha
+  };
+}
+
+function resumirInformeParaUI(inf) {
+  if (!inf) return null;
+  return {
+    totalOrigen: inf.totalOrigen || 0,
+    incluidosCount: inf.incluidosCount || 0,
+    excluidosCmsCount: inf.excluidosCmsCount || 0,
+    excluidosPrivadosCount: inf.excluidosPrivadosCount || 0,
+    desconocidosCount: inf.desconocidosCount || 0,
+    incluidos: (inf.incluidos || []).slice(0, 500),
+    excluidosCms: (inf.excluidosCms || []).slice(0, 500),
+    excluidosPrivados: (inf.excluidosPrivados || []).slice(0, 500),
+    desconocidos: (inf.desconocidos || []).slice(0, 500)
+  };
+}
+
+async function prepararOrigenParaPublicacion(rootDir, origen = { tipo: "cms_actual" }, opts = {}) {
+  const tipo = (origen && origen.tipo) || "cms_actual";
+  const onProgress = typeof opts.onProgress === "function" ? opts.onProgress : () => {};
+  const isCancelled = typeof opts.isCancelled === "function" ? opts.isCancelled : () => false;
+  const tmpStage = fs.mkdtempSync(path.join(os.tmpdir(), "lotlab-src-"));
+  const tmpZip = path.join(os.tmpdir(), `lotlab-src-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.zip`);
+
+  try {
+    if (isCancelled()) throw new Error("PREVISUALIZACION_CANCELADA");
+    if (tipo === "cms_actual") {
+      onProgress({ faseLabel: "Analizando archivos y estructura del CMS...", detalleFase: "Verificando referencias de la web", porcentaje: 6, procesados: 0, total: 0 });
+      const prev = await webExporter.previsualizarCompilacion({ rootDir });
+      if (isCancelled()) throw new Error("PREVISUALIZACION_CANCELADA");
+      const erroresComp = prev.diagnosticoReferencias?.resumen?.erroresReales || 0;
+      if (erroresComp > 0) {
+        throw new Error(`Existen ${erroresComp} errores reales de referencia en la compilación; corrígelos antes de publicar.`);
+      }
+      onProgress({ faseLabel: "Preparando el paquete web seguro...", detalleFase: "Exportando archivos públicos", porcentaje: 14, procesados: 0, total: 0 });
+      const exp = await webExporter.exportarWebProduccion({
+        rootDir,
+        destino: tmpStage,
+        omitirManifiestoLocal: Boolean(opts.omitirManifiestoLocal),
+        isCancelled,
+        onProgress: (p) => {
+          if (p.estado === "copiando" && p.total > 0) {
+            const pct = 14 + Math.round((p.procesados / p.total) * 30);
+            onProgress({
+              faseLabel: "Preparando el paquete web seguro...",
+              detalleFase: p.archivoActual || `${p.procesados}/${p.total} archivos`,
+              porcentaje: Math.min(44, pct),
+              procesados: p.procesados,
+              total: p.total
+            });
+          }
+        }
+      });
+      if (isCancelled()) throw new Error("PREVISUALIZACION_CANCELADA");
+      onProgress({ faseLabel: "Generando el ZIP y calculando SHA-256...", detalleFase: "Iniciando compresión...", porcentaje: 45, procesados: 0, total: exp.totalArchivos || 0 });
+      const z = await crearZipExportacion(exp.ruta, tmpZip, {
+        isCancelled,
+        onProgress: (proc, tot, arch) => {
+          const pct = 45 + Math.round((proc / Math.max(1, tot)) * 25);
+          onProgress({
+            faseLabel: "Generando el ZIP y calculando SHA-256...",
+            detalleFase: arch || `${proc}/${tot}`,
+            porcentaje: Math.min(70, pct),
+            procesados: proc,
+            total: tot
+          });
+        }
+      });
+      const mapaLocal = listarEntradasDesdeZipBuffer(fs.readFileSync(tmpZip));
+      const incList = Object.keys(mapaLocal).sort().map(r => ({ ruta: r, tamano: mapaLocal[r].tamano || 0 }));
+      return {
+        tmpStage,
+        tmpZip,
+        zipInfo: { tamanoBytes: z.tamanoBytes, sha256: z.sha256, totalArchivos: z.totalArchivos },
+        mapaLocal,
+        informeLimpieza: {
+          totalOrigen: incList.length + (prev.resumenCambios?.excluidos || 0),
+          incluidosCount: incList.length,
+          excluidosCmsCount: prev.resumenCambios?.excluidos || 0,
+          excluidosPrivadosCount: 0,
+          desconocidosCount: 0,
+          incluidos: incList,
+          excluidosCms: [],
+          excluidosPrivados: [],
+          desconocidos: []
+        },
+        bloqueadoPorRevision: false,
+        origenInfo: {
+          tipo: "cms_actual",
+          etiqueta: "Versión actual del CMS",
+          nombre: `CMS local v${prev.versionCompleta}`,
+          ruta: rootDir,
+          formato: "workspace",
+          versionIdentificada: prev.versionCompleta,
+          fecha: new Date().toISOString()
+        }
+      };
+    }
+
+    const ruta = String(origen?.ruta || "").trim();
+    if (!ruta) {
+      throw new Error(`Debes seleccionar una ruta válida para el origen "${tipo}".`);
+    }
+    const esZip = tipo === "zip" || ((tipo === "compilacion" || tipo === "backup") && ruta.toLowerCase().endsWith(".zip"));
+
+    if (esZip) {
+      onProgress({ faseLabel: "Comprobando y clasificando el archivo ZIP...", detalleFase: path.basename(ruta), porcentaje: 8, procesados: 0, total: 0 });
+      const valZip = zipUtils.validarYLeerZipWeb(ruta, {
+        isCancelled,
+        onProgress: (proc, tot, arch) => {
+          const pct = 10 + Math.round((proc / Math.max(1, tot)) * 34);
+          onProgress({
+            faseLabel: "Clasificando archivos públicos, internos y privados...",
+            detalleFase: arch || `${proc}/${tot}`,
+            porcentaje: Math.min(44, pct),
+            procesados: proc,
+            total: tot
+          });
+        }
+      });
+      if (isCancelled()) throw new Error("PREVISUALIZACION_CANCELADA");
+      onProgress({ faseLabel: "Generando el ZIP seguro y calculando SHA-256...", detalleFase: "Empaquetando archivos públicos...", porcentaje: 45, procesados: 0, total: valZip.entradasLimpias.length });
+      const z = await zipUtils.crearZipDesdeEntradas(valZip.entradasLimpias, tmpZip, {
+        isCancelled,
+        onProgress: (proc, tot, arch) => {
+          const pct = 45 + Math.round((proc / Math.max(1, tot)) * 25);
+          onProgress({
+            faseLabel: "Generando el ZIP seguro y calculando SHA-256...",
+            detalleFase: arch || `${proc}/${tot}`,
+            porcentaje: Math.min(70, pct),
+            procesados: proc,
+            total: tot
+          });
+        }
+      });
+      return {
+        tmpStage,
+        tmpZip,
+        zipInfo: { tamanoBytes: z.tamanoBytes, sha256: z.sha256, totalArchivos: z.totalArchivos },
+        mapaLocal: valZip.mapaLimpio,
+        informeLimpieza: valZip.informeLimpieza,
+        bloqueadoPorRevision: valZip.bloqueadoPorRevision,
+        origenInfo: {
+          tipo,
+          etiqueta: tipo === "compilacion" ? "Compilación guardada (ZIP)" : (tipo === "backup" ? "Backup del CMS (ZIP)" : "Archivo ZIP del ordenador"),
+          nombre: path.basename(ruta),
+          ruta,
+          formato: "zip",
+          versionIdentificada: valZip.versionIdentificada || null,
+          fecha: valZip.fecha || null
+        }
+      };
+    }
+
+    onProgress({ faseLabel: "Analizando y clasificando archivos de la carpeta...", detalleFase: path.basename(ruta), porcentaje: 10, procesados: 0, total: 0 });
+    const valDir = validarYRecogerCarpetaWeb(ruta, {
+      isCancelled,
+      onProgress: (count, arch) => {
+        onProgress({
+          faseLabel: "Clasificando archivos públicos, internos y privados...",
+          detalleFase: `${count} archivos revisados (${arch})`,
+          porcentaje: 28,
+          procesados: count,
+          total: 0
+        });
+      }
+    });
+    if (isCancelled()) throw new Error("PREVISUALIZACION_CANCELADA");
+    onProgress({ faseLabel: "Generando el ZIP y calculando SHA-256...", detalleFase: "Empaquetando archivos públicos...", porcentaje: 45, procesados: 0, total: valDir.archivos.length });
+    const z = await zipUtils.crearZipDesdeEntradas(valDir.archivos, tmpZip, {
+      isCancelled,
+      onProgress: (proc, tot, arch) => {
+        const pct = 45 + Math.round((proc / Math.max(1, tot)) * 25);
+        onProgress({
+          faseLabel: "Generando el ZIP y calculando SHA-256...",
+          detalleFase: arch || `${proc}/${tot}`,
+          porcentaje: Math.min(70, pct),
+          procesados: proc,
+          total: tot
+        });
+      }
+    });
+    const mapaLocal = listarEntradasDesdeZipBuffer(fs.readFileSync(tmpZip));
+    return {
+      tmpStage,
+      tmpZip,
+      zipInfo: { tamanoBytes: z.tamanoBytes, sha256: z.sha256, totalArchivos: z.totalArchivos },
+      mapaLocal,
+      informeLimpieza: valDir.informeLimpieza,
+      bloqueadoPorRevision: valDir.bloqueadoPorRevision,
+      origenInfo: {
+        tipo,
+        etiqueta: tipo === "compilacion" ? "Compilación guardada (carpeta)" : (tipo === "backup" ? "Backup del CMS (carpeta)" : "Carpeta del ordenador"),
+        nombre: path.basename(ruta),
+        ruta,
+        formato: "carpeta",
+        versionIdentificada: valDir.versionIdentificada || null,
+        fecha: valDir.fecha || null
+      }
+    };
+  } catch (err) {
+    try { fs.rmSync(tmpStage, { recursive: true, force: true }); } catch {}
+    try { if (fs.existsSync(tmpZip)) fs.unlinkSync(tmpZip); } catch {}
+    throw err;
+  }
+}
+
+async function prepararYPrevisualizar(rootDir, destino = "preview", opciones = {}) {
+  const repoCfg = obtenerConfigDestino(destino);
+  const onProgress = typeof opciones.onProgress === "function" ? opciones.onProgress : () => {};
+  const isCancelled = typeof opciones.isCancelled === "function" ? opciones.isCancelled : () => false;
+
+  onProgress({ faseLabel: "Comprobando conexión y origen seleccionado...", detalleFase: `${repoCfg.owner}/${repoCfg.repo}`, porcentaje: 2, procesados: 0, total: 0 });
+  if (!opciones.omitirConexion) {
+    const conn = await comprobarConexion();
+    if (!conn.ok) throw new Error(conn.error || "Sin conexión válida con GitHub");
+  }
+  if (isCancelled()) throw new Error("PREVISUALIZACION_CANCELADA");
+
+  const origen = opciones.origen || { tipo: "cms_actual" };
+  const omitirManifiesto = destino === "produccion" || origen.tipo !== "cms_actual";
+  const historial = leerHistorialPublicaciones();
+  const ultimaPub = historial.find(h => h.destino === destino && h.estado === "publicado") || null;
+
+  const prep = await prepararOrigenParaPublicacion(rootDir, origen, {
+    omitirManifiestoLocal: omitirManifiesto,
+    onProgress,
+    isCancelled
+  });
+  try {
+    if (isCancelled()) throw new Error("PREVISUALIZACION_CANCELADA");
+    const token = obtenerToken();
+    let refRemota = null;
+    let mapaRemoto = null;
+    let errorComparacion = null;
+
+    onProgress({
+      faseLabel: `Verificando la última versión publicada en ${destino === "produccion" ? "Público" : "Pruebas"}...`,
+      detalleFase: `${repoCfg.owner}/${repoCfg.repo}`,
+      porcentaje: 72,
+      procesados: 0,
+      total: 0
+    });
+
+    if (destino === "produccion") {
+      const oficial = await obtenerInventarioOficialVerificado(repoCfg, token, { onProgress, isCancelled });
+      mapaRemoto = oficial.archivos;
+      refRemota = {
+        tagName: oficial.tagName,
+        versionPublicada: oficial.versionPublicada,
+        fecha: oficial.fecha,
+        sha256: oficial.sha256,
+        htmlUrl: oficial.htmlUrl,
+        totalArchivos: oficial.totalArchivos
+      };
+    } else {
+      try {
+        const prevRel = await obtenerInventarioOficialVerificado(repoCfg, token, { onProgress, isCancelled });
+        mapaRemoto = prevRel.archivos;
+        refRemota = {
+          tagName: prevRel.tagName,
+          versionPublicada: prevRel.versionPublicada,
+          fecha: prevRel.fecha,
+          sha256: prevRel.sha256,
+          htmlUrl: prevRel.htmlUrl,
+          totalArchivos: prevRel.totalArchivos
+        };
+      } catch (errPrev) {
+        if (origen.tipo === "cms_actual") {
+          const prevLocal = await webExporter.previsualizarCompilacion({ rootDir });
+          return {
+            ok: true,
+            destino,
+            repositorio: `${repoCfg.owner}/${repoCfg.repo}`,
+            habilitado: Boolean(repoCfg.habilitado),
+            modo: "release_zip",
+            versionCompleta: prep.origenInfo.versionIdentificada || prevLocal.versionCompleta,
+            origenInfo: prep.origenInfo,
+            ultimaPublicacion: ultimaPub,
+            referenciaOficial: null,
+            avisoComparacion: errPrev.message,
+            zipInfo: prep.zipInfo,
+            resumen: prevLocal.resumenCambios,
+            detalle: {
+              anadidos: (prevLocal.detalle?.anadidos || []).slice(0, 300),
+              modificados: (prevLocal.detalle?.modificados || []).slice(0, 300),
+              eliminados: (prevLocal.detalle?.eliminados || []).slice(0, 300)
+            }
+          };
+        }
+        errorComparacion = errPrev.message;
+      }
+    }
+
+    if (errorComparacion || !mapaRemoto) {
+      throw new Error(errorComparacion || `No se pudo obtener la referencia publicada en ${destino} para comparar.`);
+    }
+    if (isCancelled()) throw new Error("PREVISUALIZACION_CANCELADA");
+
+    onProgress({
+      faseLabel: "Comparando archivos y detectando diferencias...",
+      detalleFase: `Comparando contra ${refRemota?.tagName || "última versión"}`,
+      porcentaje: 89,
+      procesados: 0,
+      total: 0
+    });
+    const comp = compararInventariosZip(mapaRemoto, prep.mapaLocal);
+
+    onProgress({
+      faseLabel: "Generando el informe final de previsualización...",
+      detalleFase: `+${comp.anadidos.length} nuevos · ~${comp.modificados.length} modificados · -${comp.eliminados.length} eliminados`,
+      porcentaje: 97,
+      procesados: 0,
+      total: 0
+    });
+    return {
+      ok: true,
+      destino,
+      repositorio: `${repoCfg.owner}/${repoCfg.repo}`,
+      habilitado: Boolean(repoCfg.habilitado),
+      modo: "release_zip",
+      versionCompleta: prep.origenInfo.versionIdentificada || null,
+      origenInfo: prep.origenInfo,
+      informeLimpieza: resumirInformeParaUI(prep.informeLimpieza),
+      bloqueadoPorRevision: Boolean(prep.bloqueadoPorRevision),
+      ultimaPublicacion: ultimaPub,
+      referenciaOficial: refRemota,
+      zipInfo: prep.zipInfo,
+      resumen: {
+        anadidos: comp.anadidos.length,
+        modificados: comp.modificados.length,
+        eliminados: comp.eliminados.length,
+        sinCambios: comp.sinCambiosCount
+      },
+      detalle: {
+        anadidos: comp.anadidos.slice(0, 500),
+        modificados: comp.modificados.slice(0, 500),
+        eliminados: comp.eliminados.slice(0, 500),
+        totalAnadidos: comp.anadidos.length,
+        totalModificados: comp.modificados.length,
+        totalEliminados: comp.eliminados.length
+      }
+    };
+  } finally {
+    try { fs.rmSync(prep.tmpStage, { recursive: true, force: true }); } catch {}
+    try { if (fs.existsSync(prep.tmpZip)) fs.unlinkSync(prep.tmpZip); } catch {}
+  }
+}
+
+async function prepararYPrevisualizarPreview(rootDir, opciones = {}) {
+  return prepararYPrevisualizar(rootDir, "preview", opciones);
+}
+
+async function subirPaqueteRelease({ destino = "preview", zipPath, zipSha256, tagName, versionLabel, totalArchivos, onProgress, isCancelled }) {
+  const repoCfg = obtenerConfigDestino(destino);
+  if (!repoCfg.habilitado) {
+    throw new Error(`La publicación en "${destino}" (${repoCfg.owner}/${repoCfg.repo}) está bloqueada por seguridad.`);
+  }
+  const { owner, repo, branch, workflowFile, zipAssetName, shaAssetName, prerelease } = repoCfg;
+  const zipBuf = fs.readFileSync(zipPath);
+  const shaText = `${zipSha256}  ${zipAssetName}\n`;
+
+  onProgress({ estado: "creando_release", faseLabel: `Creando Release ${tagName} en GitHub...`, procesados: 0, total: 2, porcentaje: 45 });
+  const relRes = await ghRequest("POST", `/repos/${owner}/${repo}/releases`, {
+    tag_name: tagName,
+    target_commitish: branch,
+    name: `LOT-LAB ${destino === "produccion" ? "Oficial" : "Preview"} ${versionLabel} (${tagName})`,
+    body: `Publicación (${destino}) generada desde el CMS local.\n- Versión: ${versionLabel}\n- Archivos: ${totalArchivos}\n- SHA-256 (${zipAssetName}): \`${zipSha256}\``,
+    draft: false,
+    prerelease: Boolean(prerelease)
+  });
+  const releaseId = relRes.data.id;
+  const releaseUrl = relRes.data.html_url || `https://github.com/${owner}/${repo}/releases/tag/${tagName}`;
+
+  if (isCancelled()) throw new Error("PUBLICACION_CANCELADA");
+
+  onProgress({
+    estado: "subiendo_paquete",
+    faseLabel: `Subiendo ${zipAssetName} (${(zipBuf.length / (1024 * 1024)).toFixed(1)} MB) a Release...`,
+    procesados: 0,
+    total: 2,
+    porcentaje: 60,
+    archivoActual: zipAssetName
+  });
+
+  await ghRequest("POST", `/repos/${owner}/${repo}/releases/${releaseId}/assets?name=${encodeURIComponent(zipAssetName)}`, zipBuf, null, 0, {
+    hostname: "uploads.github.com",
+    contentType: "application/zip",
+    timeoutMs: 300000
+  });
+
+  if (isCancelled()) throw new Error("PUBLICACION_CANCELADA");
+
+  onProgress({
+    estado: "subiendo_paquete",
+    faseLabel: `Subiendo verificación SHA-256 (${shaAssetName})...`,
+    procesados: 1,
+    total: 2,
+    porcentaje: 82,
+    archivoActual: shaAssetName
+  });
+
+  await ghRequest("POST", `/repos/${owner}/${repo}/releases/${releaseId}/assets?name=${encodeURIComponent(shaAssetName)}`, Buffer.from(shaText, "utf8"), null, 0, {
+    hostname: "uploads.github.com",
+    contentType: "text/plain; charset=utf-8",
+    timeoutMs: 60000
+  });
+
+  if (isCancelled()) throw new Error("PUBLICACION_CANCELADA");
+
+  onProgress({
+    estado: "lanzando_actions",
+    faseLabel: `Lanzando workflow ${repoCfg.workflowNombre} en GitHub Actions...`,
+    procesados: 2,
+    total: 2,
+    porcentaje: 92,
+    archivoActual: workflowFile
+  });
+
+  let workflowLanzado = false;
+  let workflowError = null;
+  try {
+    const wfInputs = {
+      release_tag: tagName,
+      expected_sha256: zipSha256
+    };
+    if (destino === "produccion") {
+      wfInputs.modo = "desplegar";
+    }
+    await ghRequest("POST", `/repos/${owner}/${repo}/actions/workflows/${workflowFile}/dispatches`, {
+      ref: branch,
+      inputs: wfInputs
+    });
+    workflowLanzado = true;
+  } catch (wfErr) {
+    workflowError = wfErr.message;
+    registrarDiagnostico({
+      operacion: `POST /actions/workflows/dispatches (${destino})`,
+      status: wfErr.status || null,
+      mensaje: wfErr.message,
+      details: wfErr.details || null
+    });
+  }
+
+  return {
+    releaseId,
+    releaseUrl,
+    tagName,
+    tamanoZipBytes: zipBuf.length,
+    zipSha256,
+    workflowLanzado,
+    workflowError
+  };
+}
+
+async function subirPaqueteReleasePreview(opts) {
+  return subirPaqueteRelease(Object.assign({}, opts, { destino: "preview" }));
+}
+
+async function ejecutarPublicacion({ rootDir, destino = "preview", origen = { tipo: "cms_actual" }, onProgress, isCancelled }) {
+  const repoCfg = obtenerConfigDestino(destino);
+  if (!repoCfg.habilitado) {
+    throw new Error(`La publicación en "${destino}" (${repoCfg.owner}/${repoCfg.repo}) está bloqueada por seguridad en esta fase.`);
+  }
+  const cfgExp = webExporter.leerConfigExportacion();
+  const ahora = new Date();
+  const stamp = ahora.getFullYear() +
+    String(ahora.getMonth() + 1).padStart(2, "0") +
+    String(ahora.getDate()).padStart(2, "0") + "-" +
+    String(ahora.getHours()).padStart(2, "0") +
+    String(ahora.getMinutes()).padStart(2, "0") +
+    String(ahora.getSeconds()).padStart(2, "0");
+
+  const copiaBaseDir = path.join(cfgExp.backupDir, `${repoCfg.tagPrefix}-${stamp}`);
+  onProgress({ estado: "exportando", faseLabel: "Preparando exportación limpia desde el origen seleccionado...", procesados: 0, total: 0, porcentaje: 5 });
+
+  let expInfo;
+  let tmpZip = path.join(os.tmpdir(), `lotlab-${repoCfg.tagPrefix}-${stamp}.zip`);
+  let zipPrecalculado = null;
+
+  if (!origen || origen.tipo === "cms_actual") {
+    expInfo = await webExporter.exportarWebProduccion({
+      rootDir,
+      destino: copiaBaseDir,
+      environment: destino,
+      omitirManifiestoLocal: destino === "produccion",
+      isCancelled,
+      onProgress: (p) => {
+        if (p.estado === "copiando") {
+          onProgress({
+            estado: "exportando",
+            faseLabel: `Exportando copia local (${p.procesados}/${p.total})...`,
+            procesados: p.procesados,
+            total: p.total,
+            porcentaje: Math.min(20, Math.round((p.porcentaje || 0) * 0.2))
+          });
+        }
+      }
+    });
+  } else {
+    const prep = await prepararOrigenParaPublicacion(rootDir, origen, { omitirManifiestoLocal: true, isCancelled });
+    try {
+      if (prep.bloqueadoPorRevision) {
+        const listaDesc = (prep.informeLimpieza?.desconocidos || []).slice(0, 10).map(x => x.ruta).join(", ");
+        throw new Error(`Publicación bloqueada por seguridad: hay ${prep.informeLimpieza?.desconocidosCount || 1} archivo(s) desconocido(s) pendiente(s) de revisión (${listaDesc}).`);
+      }
+      fs.mkdirSync(copiaBaseDir, { recursive: true });
+      const zipBuf = fs.readFileSync(prep.tmpZip);
+      const entradas = listarEntradasDesdeZipBuffer(zipBuf);
+      for (const [rel, ent] of Object.entries(entradas)) {
+        const dst = path.join(copiaBaseDir, rel);
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.writeFileSync(dst, zipUtils.extraerEntradaDesdeChunk(zipBuf.subarray(ent.localHeaderOffset), ent));
+      }
+      fs.copyFileSync(prep.tmpZip, tmpZip);
+      zipPrecalculado = prep.zipInfo;
+      const verParts = String(prep.origenInfo.versionIdentificada || "0.0.0.0").split(".");
+      expInfo = {
+        version: verParts.slice(0, 3).join(".") || "0.0.0",
+        build: verParts[3] || "0",
+        versionCompleta: prep.origenInfo.versionIdentificada || "sin-version",
+        ruta: copiaBaseDir,
+        totalArchivos: prep.zipInfo.totalArchivos,
+        origenInfo: prep.origenInfo
+      };
+    } finally {
+      try { fs.rmSync(prep.tmpStage, { recursive: true, force: true }); } catch {}
+      try { if (fs.existsSync(prep.tmpZip)) fs.unlinkSync(prep.tmpZip); } catch {}
+    }
+  }
+
+  const verCompleta = expInfo.versionCompleta || `${expInfo.version}.${expInfo.build}`;
+  const versionLabel = `v${verCompleta}`;
+  const tagName = `${repoCfg.tagPrefix}-${stamp}-v${verCompleta}`;
+
+  const historial = leerHistorialPublicaciones();
+  const registro = {
+    id: "pub-" + Date.now(),
+    modo: "release_zip",
+    destino,
+    origen: origen || { tipo: "cms_actual" },
+    repositorio: `${repoCfg.owner}/${repoCfg.repo}`,
+    rama: repoCfg.branch,
+    fecha: ahora.toISOString(),
+    versionCompleta: verCompleta,
+    technicalBuildId: expInfo.technicalBuildId || null,
+    copiaLocal: expInfo.ruta,
+    totalArchivos: expInfo.totalArchivos,
+    tagName,
+    releaseId: null,
+    releaseUrl: null,
+    zipSha256: null,
+    tamanoZipBytes: 0,
+    estado: "en_curso",
+    pagesUrl: repoCfg.pagesUrlDefault,
+    error: null
+  };
+
+  try {
+    onProgress({ estado: "empaquetando", faseLabel: "Empaquetando exportación web en ZIP...", procesados: 0, total: expInfo.totalArchivos, porcentaje: 22 });
+    const zipInfo = zipPrecalculado
+      ? { zipPath: tmpZip, totalArchivos: zipPrecalculado.totalArchivos, tamanoBytes: zipPrecalculado.tamanoBytes, sha256: zipPrecalculado.sha256 }
+      : await crearZipExportacion(expInfo.ruta, tmpZip, {
+        isCancelled,
+        onProgress: (proc, tot, arch) => {
+          const pct = 22 + Math.round((proc / Math.max(1, tot)) * 20);
+          onProgress({ estado: "empaquetando", faseLabel: `Empaquetando ZIP (${proc}/${tot})...`, procesados: proc, total: tot, porcentaje: pct, archivoActual: arch });
+        }
+      });
+
+    const pub = await subirPaqueteRelease({
+      destino,
+      zipPath: tmpZip,
+      zipSha256: zipInfo.sha256,
+      tagName,
+      versionLabel,
+      totalArchivos: zipInfo.totalArchivos,
+      onProgress,
+      isCancelled
+    });
+
+    registro.releaseId = pub.releaseId;
+    registro.releaseUrl = pub.releaseUrl;
+    registro.zipSha256 = pub.zipSha256;
+    registro.tamanoZipBytes = pub.tamanoZipBytes;
+    registro.workflowLanzado = pub.workflowLanzado;
+    registro.workflowError = pub.workflowError;
+    registro.estado = "publicado";
+    historial.unshift(registro);
+    guardarHistorialPublicaciones(historial);
+    return Object.assign({ ok: true }, registro);
+  } catch (err) {
+    registro.estado = err.message === "PUBLICACION_CANCELADA" ? "cancelado" : "error";
+    registro.error = err.message;
+    registrarDiagnostico({
+      operacion: `ejecutarPublicacion (${destino})`,
+      tagName,
+      mensaje: err.message,
+      status: err.status || null,
+      rateHeaders: err.rateHeaders || null,
+      details: err.details || null,
+      stack: err.stack || null
+    });
+    historial.unshift(registro);
+    guardarHistorialPublicaciones(historial);
+    throw err;
+  } finally {
+    try { if (fs.existsSync(tmpZip)) fs.unlinkSync(tmpZip); } catch { }
+  }
+}
+
+async function ejecutarPublicacionPreview(opts) {
+  return ejecutarPublicacion(Object.assign({}, opts, { destino: "preview" }));
+}
+
+async function restaurarVersion({ destino = "preview", idRegistro, onProgress, isCancelled }) {
+  const repoCfg = obtenerConfigDestino(destino);
+  if (!repoCfg.habilitado) {
+    throw new Error(`La restauración en "${destino}" (${repoCfg.owner}/${repoCfg.repo}) está bloqueada por seguridad en esta fase.`);
+  }
+  const { owner, repo, branch, workflowFile, pagesUrlDefault, tagPrefix } = repoCfg;
+  const historial = leerHistorialPublicaciones();
+  const target = historial.find(h => h.id === idRegistro && h.destino === destino);
+  if (!target) throw new Error(`No se encontró la versión solicitada en el historial de ${destino}.`);
+
+  if (target.tagName) {
+    try {
+      onProgress({ estado: "lanzando_actions", faseLabel: `Comprobando Release ${target.tagName} en GitHub...`, procesados: 0, total: 1, porcentaje: 50 });
+      await ghRequest("GET", `/repos/${owner}/${repo}/releases/tags/${encodeURIComponent(target.tagName)}`);
+      await ghRequest("POST", `/repos/${owner}/${repo}/actions/workflows/${workflowFile}/dispatches`, {
+        ref: branch,
+        inputs: Object.assign({
+          release_tag: target.tagName,
+          expected_sha256: target.zipSha256 || ""
+        }, destino === "produccion" ? { modo: "desplegar" } : {})
+      });
+      const regDirecto = {
+        id: "pub-" + Date.now(),
+        modo: "release_zip",
+        destino,
+        repositorio: `${owner}/${repo}`,
+        rama: branch,
+        fecha: new Date().toISOString(),
+        versionCompleta: target.versionCompleta,
+        copiaLocal: target.copiaLocal,
+        totalArchivos: target.totalArchivos,
+        tagName: target.tagName,
+        releaseId: target.releaseId,
+        releaseUrl: target.releaseUrl,
+        zipSha256: target.zipSha256,
+        tamanoZipBytes: target.tamanoZipBytes,
+        workflowLanzado: true,
+        restauradoDe: target.id,
+        estado: "publicado",
+        pagesUrl: pagesUrlDefault,
+        error: null
+      };
+      historial.unshift(regDirecto);
+      guardarHistorialPublicaciones(historial);
+      return Object.assign({ ok: true }, regDirecto);
+    } catch (_) { }
+  }
+
+  if (!target.copiaLocal || !fs.existsSync(target.copiaLocal)) {
+    throw new Error("La copia local de esa versión ya no existe en disco: " + (target.copiaLocal || "—"));
+  }
+
+  const stamp = "rest-" + Date.now();
+  const tagName = `${tagPrefix}-${stamp}-v${target.versionCompleta}`;
+  const tmpZip = path.join(os.tmpdir(), `lotlab-${tagPrefix}-restore-${stamp}.zip`);
+
+  try {
+    onProgress({ estado: "empaquetando", faseLabel: `Re-empaquetando copia local v${target.versionCompleta}...`, procesados: 0, total: target.totalArchivos || 0, porcentaje: 20 });
+    const zipInfo = await crearZipExportacion(target.copiaLocal, tmpZip, { isCancelled });
+    const pub = await subirPaqueteRelease({
+      destino,
+      zipPath: tmpZip,
+      zipSha256: zipInfo.sha256,
+      tagName,
+      versionLabel: `v${target.versionCompleta} (restauración)`,
+      totalArchivos: zipInfo.totalArchivos,
+      onProgress,
+      isCancelled
+    });
+
+    const registroRest = {
+      id: "pub-" + Date.now(),
+      modo: "release_zip",
+      destino,
+      repositorio: `${owner}/${repo}`,
+      rama: branch,
+      fecha: new Date().toISOString(),
+      versionCompleta: target.versionCompleta,
+      copiaLocal: target.copiaLocal,
+      totalArchivos: zipInfo.totalArchivos,
+      tagName: pub.tagName,
+      releaseId: pub.releaseId,
+      releaseUrl: pub.releaseUrl,
+      zipSha256: pub.zipSha256,
+      tamanoZipBytes: pub.tamanoZipBytes,
+      workflowLanzado: pub.workflowLanzado,
+      workflowError: pub.workflowError,
+      restauradoDe: target.id,
+      estado: "publicado",
+      pagesUrl: pagesUrlDefault,
+      error: null
+    };
+    historial.unshift(registroRest);
+    guardarHistorialPublicaciones(historial);
+    return Object.assign({ ok: true }, registroRest);
+  } finally {
+    try { if (fs.existsSync(tmpZip)) fs.unlinkSync(tmpZip); } catch { }
+  }
+}
+
+async function restaurarVersionPreview(opts) {
+  return restaurarVersion(Object.assign({}, opts, { destino: "preview" }));
+}
+
+async function consultarUltimaEjecucionWorkflow(destino = "preview") {
+  const repoCfg = obtenerConfigDestino(destino);
+  const token = obtenerToken();
+  if (!token) return { ok: false, error: "Sin token configurado" };
+  const { owner, repo, workflowFile, pagesUrlDefault } = repoCfg;
+  let latest = null;
+  try {
+    const runsRes = await ghRequest("GET", `/repos/${owner}/${repo}/actions/workflows/${workflowFile}/runs?per_page=5`);
+    const runs = (runsRes.data && runsRes.data.workflow_runs) || [];
+    latest = runs[0] || null;
+  } catch (_) { }
+  let pagesUrl = pagesUrlDefault;
+  try {
+    const pRes = await ghRequest("GET", `/repos/${owner}/${repo}/pages`);
+    if (pRes.data && pRes.data.html_url) pagesUrl = pRes.data.html_url;
+  } catch (_) { }
+
+  return {
+    ok: true,
+    destino,
+    pagesUrl,
+    ultimoRun: latest ? {
+      id: latest.id,
+      status: latest.status,
+      conclusion: latest.conclusion,
+      createdAt: latest.created_at,
+      updatedAt: latest.updated_at,
+      htmlUrl: latest.html_url,
+      headSha: latest.head_sha
+    } : null
+  };
+}
+
+function parsearVersionDesdeConfigJs(src) {
+  if (!src || typeof src !== "string") return null;
+  const vMatch = src.match(/VERSION:\s*["']([^"']+)["']/);
+  const bMatch = src.match(/BUILD:\s*["']([^"']+)["']/);
+  if (!vMatch || !bMatch) return null;
+  const v = String(vMatch[1]).trim();
+  const b = String(bMatch[1]).trim();
+  if (!v || !b) return null;
+  return `${v}.${b}`;
+}
+
+function parseZipEOCD(buf) {
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65558); i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      return {
+        cdSize: buf.readUInt32LE(i + 12),
+        cdOffset: buf.readUInt32LE(i + 16),
+        totalEntries: buf.readUInt16LE(i + 10)
+      };
+    }
+  }
+  return null;
+}
+
+function findZipEntryInCD(cdBuf, targetNames) {
+  let pos = 0;
+  while (pos + 46 <= cdBuf.length) {
+    if (cdBuf.readUInt32LE(pos) !== 0x02014b50) break;
+    const method = cdBuf.readUInt16LE(pos + 10);
+    const compSize = cdBuf.readUInt32LE(pos + 20);
+    const uncompSize = cdBuf.readUInt32LE(pos + 24);
+    const nameLen = cdBuf.readUInt16LE(pos + 28);
+    const extraLen = cdBuf.readUInt16LE(pos + 30);
+    const commentLen = cdBuf.readUInt16LE(pos + 32);
+    const localHeaderOffset = cdBuf.readUInt32LE(pos + 42);
+    const name = cdBuf.subarray(pos + 46, pos + 46 + nameLen).toString("utf8").replace(/\\/g, "/");
+    if (targetNames.some(t => name === t || name.endsWith("/" + t))) {
+      return { name, method, compSize, uncompSize, localHeaderOffset };
+    }
+    pos += 46 + nameLen + extraLen + commentLen;
+  }
+  return null;
+}
+
+function extractZipEntryFromChunk(chunk, entry) {
+  if (chunk.length < 30 || chunk.readUInt32LE(0) !== 0x04034b50) {
+    throw new Error("Cabecera local ZIP inválida");
+  }
+  const nameLen = chunk.readUInt16LE(26);
+  const extraLen = chunk.readUInt16LE(28);
+  const dataStart = 30 + nameLen + extraLen;
+  const compData = chunk.subarray(dataStart, dataStart + entry.compSize);
+  if (entry.method === 0) return compData;
+  if (entry.method === 8) return zlib.inflateRawSync(compData);
+  throw new Error("Método de compresión ZIP no soportado: " + entry.method);
+}
+
+async function extraerEntradaDesdeReleaseZip(zipAsset, token, targetNames) {
+  if (!zipAsset || !zipAsset.url || !zipAsset.size) return null;
+  const r1 = await fetch(zipAsset.url, {
+    redirect: "manual",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/octet-stream",
+      "User-Agent": "LOT-LAB-CMS-Publisher/1.0"
+    }
+  });
+  const signedUrl = r1.headers.get("location");
+  if (!signedUrl) {
+    if (!r1.ok) throw new Error(`Error descargando asset (${r1.status})`);
+    const fullBuf = Buffer.from(await r1.arrayBuffer());
+    const eocd = parseZipEOCD(fullBuf);
+    if (!eocd) return null;
+    const cdBuf = fullBuf.subarray(eocd.cdOffset, eocd.cdOffset + eocd.cdSize);
+    const entry = findZipEntryInCD(cdBuf, targetNames);
+    if (!entry) return null;
+    return extractZipEntryFromChunk(fullBuf.subarray(entry.localHeaderOffset), entry).toString("utf8");
+  }
+
+  const tailStart = Math.max(0, zipAsset.size - 65558);
+  const tailRes = await fetch(signedUrl, { headers: { Range: `bytes=${tailStart}-${zipAsset.size - 1}` } });
+  if (tailRes.status !== 206 && !tailRes.ok) {
+    throw new Error(`Error leyendo índice ZIP (${tailRes.status})`);
+  }
+  const tailBuf = Buffer.from(await tailRes.arrayBuffer());
+  const eocd = parseZipEOCD(tailBuf);
+  if (!eocd) return null;
+
+  const cdRes = await fetch(signedUrl, {
+    headers: { Range: `bytes=${eocd.cdOffset}-${eocd.cdOffset + eocd.cdSize - 1}` }
+  });
+  if (cdRes.status !== 206 && !cdRes.ok) return null;
+  const cdBuf = Buffer.from(await cdRes.arrayBuffer());
+  const entry = findZipEntryInCD(cdBuf, targetNames);
+  if (!entry) return null;
+
+  const readLen = 30 + 512 + entry.compSize;
+  const entRes = await fetch(signedUrl, {
+    headers: { Range: `bytes=${entry.localHeaderOffset}-${Math.min(zipAsset.size - 1, entry.localHeaderOffset + readLen - 1)}` }
+  });
+  if (entRes.status !== 206 && !entRes.ok) return null;
+  const entBuf = Buffer.from(await entRes.arrayBuffer());
+  return extractZipEntryFromChunk(entBuf, entry).toString("utf8");
+}
+
+function leerCacheVersionOficial() {
+  try {
+    if (fs.existsSync(OFFICIAL_VERSION_CACHE_FILE)) {
+      return JSON.parse(fs.readFileSync(OFFICIAL_VERSION_CACHE_FILE, "utf8"));
+    }
+  } catch (_) { }
+  return {};
+}
+
+function guardarCacheVersionOficial(cache) {
+  try {
+    fs.writeFileSync(OFFICIAL_VERSION_CACHE_FILE, JSON.stringify(cache, null, 2), "utf8");
+  } catch (_) { }
+}
+
+async function obtenerVersionRealDesdeReleaseZip(rel, zipAsset, sha256, token) {
+  if (!rel || !zipAsset) return null;
+  const cacheKey = `${rel.tag_name}::${zipAsset.id}::${sha256 || zipAsset.size}`;
+  const cache = leerCacheVersionOficial();
+  if (Object.prototype.hasOwnProperty.call(cache, cacheKey)) {
+    return cache[cacheKey];
+  }
+  let versionPublicada = null;
+  try {
+    const configJsSrc = await extraerEntradaDesdeReleaseZip(zipAsset, token, ["js/config.js"]);
+    versionPublicada = parsearVersionDesdeConfigJs(configJsSrc);
+  } catch (err) {
+    registrarDiagnostico({
+      operacion: "obtenerVersionRealDesdeReleaseZip",
+      tagName: rel.tag_name,
+      mensaje: err.message
+    });
+  }
+  if (versionPublicada) {
+    cache[cacheKey] = versionPublicada;
+    guardarCacheVersionOficial(cache);
+  }
+  return versionPublicada;
+}
+
+async function consultarUltimaReleaseReal(destino = "produccion") {
+  const repoCfg = obtenerConfigDestino(destino);
+  const token = obtenerToken();
+  if (!token) return { ok: false, error: "Sin token configurado" };
+  const { owner, repo, workflowFile, tagPrefix, zipAssetName, shaAssetName, pagesUrlDefault } = repoCfg;
+
+  const relRes = await ghRequest("GET", `/repos/${owner}/${repo}/releases?per_page=10`, null, token);
+  const releases = Array.isArray(relRes.data) ? relRes.data : [];
+  const rel = releases.find(r =>
+    !r.draft &&
+    (repoCfg.prerelease ? true : !r.prerelease) &&
+    String(r.tag_name || "").startsWith(tagPrefix + "-")
+  ) || null;
+
+  let ultimaRun = null;
+  try {
+    const runsRes = await ghRequest("GET", `/repos/${owner}/${repo}/actions/workflows/${workflowFile}/runs?per_page=3`, null, token);
+    const runs = (runsRes.data && runsRes.data.workflow_runs) || [];
+    ultimaRun = runs[0] || null;
+  } catch (_) { }
+
+  if (!rel) {
+    return { ok: true, destino, release: null, ultimaRun, pagesUrl: pagesUrlDefault };
+  }
+
+  let sha256 = null;
+  const bodyMatch = String(rel.body || "").match(/([a-f0-9]{64})/i);
+  if (bodyMatch) sha256 = bodyMatch[1].toLowerCase();
+
+  const zipAsset = (rel.assets || []).find(a => a.name === zipAssetName) || null;
+  const shaAsset = (rel.assets || []).find(a => a.name === shaAssetName) || null;
+  const versionPublicada = await obtenerVersionRealDesdeReleaseZip(rel, zipAsset, sha256, token);
+
+  let estadoPublicacion = "release_creada";
+  if (ultimaRun) {
+    if (ultimaRun.status === "completed") {
+      estadoPublicacion = ultimaRun.conclusion === "success" ? "publicado" : `fallo (${ultimaRun.conclusion || "error"})`;
+    } else {
+      estadoPublicacion = ultimaRun.status || "en_curso";
+    }
+  }
+
+  return {
+    ok: true,
+    destino,
+    pagesUrl: pagesUrlDefault,
+    release: {
+      id: rel.id,
+      tagName: rel.tag_name,
+      nombre: rel.name || rel.tag_name,
+      versionPublicada,
+      fecha: rel.published_at || rel.created_at,
+      sha256,
+      tamanoZipBytes: zipAsset ? zipAsset.size : 0,
+      tieneShaAsset: Boolean(shaAsset),
+      htmlUrl: rel.html_url,
+      estado: estadoPublicacion
+    },
+    ultimaRun: ultimaRun ? {
+      id: ultimaRun.id,
+      status: ultimaRun.status,
+      conclusion: ultimaRun.conclusion,
+      htmlUrl: ultimaRun.html_url,
+      createdAt: ultimaRun.created_at
+    } : null
+  };
+}
+
+function leerCacheInventarioOficial() {
+  try {
+    if (fs.existsSync(OFFICIAL_INVENTORY_CACHE_FILE)) {
+      return JSON.parse(fs.readFileSync(OFFICIAL_INVENTORY_CACHE_FILE, "utf8"));
+    }
+  } catch (_) { }
+  return {};
+}
+
+function guardarCacheInventarioOficial(cache) {
+  try {
+    fs.writeFileSync(OFFICIAL_INVENTORY_CACHE_FILE, JSON.stringify(cache), "utf8");
+  } catch (_) { }
+}
+
+function listarEntradasDesdeZipBuffer(zipBuf) {
+  const eocd = parseZipEOCD(zipBuf);
+  if (!eocd) throw new Error("El archivo ZIP no tiene una estructura válida (EOCD no encontrado).");
+  const cdBuf = zipBuf.subarray(eocd.cdOffset, eocd.cdOffset + eocd.cdSize);
+  const mapa = {};
+  let pos = 0;
+  while (pos + 46 <= cdBuf.length) {
+    if (cdBuf.readUInt32LE(pos) !== 0x02014b50) break;
+    const method = cdBuf.readUInt16LE(pos + 10);
+    const crc32 = cdBuf.readUInt32LE(pos + 16);
+    const compSize = cdBuf.readUInt32LE(pos + 20);
+    const uncompSize = cdBuf.readUInt32LE(pos + 24);
+    const nameLen = cdBuf.readUInt16LE(pos + 28);
+    const extraLen = cdBuf.readUInt16LE(pos + 30);
+    const commentLen = cdBuf.readUInt16LE(pos + 32);
+    const localHeaderOffset = cdBuf.readUInt32LE(pos + 42);
+    const name = cdBuf.subarray(pos + 46, pos + 46 + nameLen).toString("utf8").replace(/\\/g, "/");
+    if (name && !name.endsWith("/")) {
+      mapa[name] = { crc32, tamano: uncompSize, method, compSize, uncompSize, localHeaderOffset };
+    }
+    pos += 46 + nameLen + extraLen + commentLen;
+  }
+  return mapa;
+}
+
+async function descargarAssetReleaseBuffer(asset, token, opts = {}) {
+  const onProgress = typeof opts.onProgress === "function" ? opts.onProgress : null;
+  const isCancelled = typeof opts.isCancelled === "function" ? opts.isCancelled : () => false;
+  const r1 = await fetch(asset.url, {
+    redirect: "manual",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/octet-stream",
+      "User-Agent": "LOT-LAB-CMS-Publisher/1.0"
+    }
+  });
+  const loc = r1.headers.get("location");
+  const resp = loc ? await fetch(loc) : r1;
+  if (!resp.ok) throw new Error(`Error descargando asset ${asset.name} (${resp.status})`);
+  if (!resp.body || typeof resp.body.getReader !== "function") {
+    return Buffer.from(await resp.arrayBuffer());
+  }
+  const totalBytes = Number(resp.headers.get("content-length")) || asset.size || 0;
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let loaded = 0;
+  while (true) {
+    if (isCancelled()) {
+      try { await reader.cancel(); } catch {}
+      throw new Error("PREVISUALIZACION_CANCELADA");
+    }
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(Buffer.from(value));
+    loaded += value.byteLength;
+    if (onProgress && totalBytes > 0) {
+      onProgress(loaded, totalBytes);
+    }
+  }
+  return Buffer.concat(chunks);
+}
+
+async function obtenerInventarioOficialVerificado(repoCfg, token, opts = {}) {
+  const onProgress = typeof opts.onProgress === "function" ? opts.onProgress : null;
+  const isCancelled = typeof opts.isCancelled === "function" ? opts.isCancelled : () => false;
+  if (!token) throw new Error("No hay token de GitHub configurado para verificar la Release oficial.");
+  const { owner, repo, tagPrefix, zipAssetName, shaAssetName } = repoCfg;
+  const relRes = await ghRequest("GET", `/repos/${owner}/${repo}/releases?per_page=10`, null, token);
+  if (isCancelled()) throw new Error("PREVISUALIZACION_CANCELADA");
+  const releases = Array.isArray(relRes.data) ? relRes.data : [];
+  const rel = releases.find(r =>
+    !r.draft &&
+    (repoCfg.prerelease ? true : !r.prerelease) &&
+    String(r.tag_name || "").startsWith(tagPrefix + "-")
+  ) || null;
+  if (!rel) {
+    throw new Error("No se encontró ninguna Release oficial publicada en GitHub para comparar.");
+  }
+
+  const zipAsset = (rel.assets || []).find(a => a.name === zipAssetName) || null;
+  const shaAsset = (rel.assets || []).find(a => a.name === shaAssetName) || null;
+  if (!zipAsset) {
+    throw new Error(`La Release oficial ${rel.tag_name} no contiene el paquete ${zipAssetName}.`);
+  }
+
+  let shaBody = null;
+  const bodyMatch = String(rel.body || "").match(/([a-f0-9]{64})/i);
+  if (bodyMatch) shaBody = bodyMatch[1].toLowerCase();
+
+  let shaFile = null;
+  if (shaAsset) {
+    const shaBuf = await descargarAssetReleaseBuffer(shaAsset, token, { isCancelled });
+    const fileMatch = shaBuf.toString("utf8").match(/([a-f0-9]{64})/i);
+    if (fileMatch) shaFile = fileMatch[1].toLowerCase();
+  }
+
+  if (shaFile && shaBody && shaFile !== shaBody) {
+    throw new Error(`El SHA-256 de ${shaAssetName} (${shaFile}) no coincide con el de la Release ${rel.tag_name} (${shaBody}).`);
+  }
+  const expectedSha256 = shaFile || shaBody;
+  if (!expectedSha256) {
+    throw new Error(`La Release oficial ${rel.tag_name} no tiene un SHA-256 verificable para validar el ZIP.`);
+  }
+
+  const cacheKey = `${rel.tag_name}::${expectedSha256}`;
+  const cache = leerCacheInventarioOficial();
+  if (cache[cacheKey] && cache[cacheKey].archivos && cache[cacheKey].sha256 === expectedSha256) {
+    if (onProgress) {
+      onProgress({ faseLabel: `Referencia verificada (${rel.tag_name})`, detalleFase: "Inventario oficial verificado en caché", porcentaje: 87, procesados: 1, total: 1 });
+    }
+    return cache[cacheKey];
+  }
+
+  const zipBuf = await descargarAssetReleaseBuffer(zipAsset, token, {
+    isCancelled,
+    onProgress: (loaded, total) => {
+      if (onProgress) {
+        const pct = 73 + Math.round((loaded / Math.max(1, total)) * 13);
+        onProgress({
+          faseLabel: `Descargando y verificando ${rel.tag_name}...`,
+          detalleFase: `${(loaded / (1024 * 1024)).toFixed(1)} / ${(total / (1024 * 1024)).toFixed(1)} MB`,
+          porcentaje: Math.min(86, pct),
+          procesados: loaded,
+          total
+        });
+      }
+    }
+  });
+  if (onProgress) {
+    onProgress({ faseLabel: `Verificando SHA-256 de ${rel.tag_name}...`, detalleFase: expectedSha256.slice(0, 16) + "…", porcentaje: 87, procesados: 1, total: 1 });
+  }
+  const actualSha256 = crypto.createHash("sha256").update(zipBuf).digest("hex").toLowerCase();
+  if (actualSha256 !== expectedSha256) {
+    throw new Error(`Fallo de integridad SHA-256 al descargar ${zipAssetName} de ${rel.tag_name}: esperado ${expectedSha256}, obtenido ${actualSha256}.`);
+  }
+
+  const entradas = listarEntradasDesdeZipBuffer(zipBuf);
+  let versionPublicada = null;
+  if (entradas["js/config.js"]) {
+    const ent = entradas["js/config.js"];
+    const cfgSrc = extractZipEntryFromChunk(zipBuf.subarray(ent.localHeaderOffset), ent).toString("utf8");
+    versionPublicada = parsearVersionDesdeConfigJs(cfgSrc);
+  }
+
+  const archivosLimpios = {};
+  for (const [ruta, info] of Object.entries(entradas)) {
+    archivosLimpios[ruta] = { crc32: info.crc32, tamano: info.tamano };
+  }
+
+  const inventario = {
+    tagName: rel.tag_name,
+    sha256: actualSha256,
+    versionPublicada,
+    fecha: rel.published_at || rel.created_at,
+    htmlUrl: rel.html_url,
+    totalArchivos: Object.keys(archivosLimpios).length,
+    archivos: archivosLimpios
+  };
+  cache[cacheKey] = inventario;
+  guardarCacheInventarioOficial(cache);
+  return inventario;
+}
+
+function compararInventariosZip(mapaOficial = {}, mapaLocal = {}) {
+  const anadidos = [];
+  const modificados = [];
+  const eliminados = [];
+  let sinCambiosCount = 0;
+
+  const rutasLocal = Object.keys(mapaLocal).sort();
+  const rutasOficial = Object.keys(mapaOficial).sort();
+
+  for (const ruta of rutasLocal) {
+    const loc = mapaLocal[ruta];
+    const ofc = mapaOficial[ruta];
+    if (!ofc) {
+      anadidos.push({ ruta, tamano: loc.tamano || 0 });
+    } else if (loc.tamano !== ofc.tamano || loc.crc32 !== ofc.crc32) {
+      modificados.push({ ruta, tamano: loc.tamano || 0, tamanoAnterior: ofc.tamano || 0 });
+    } else {
+      sinCambiosCount++;
+    }
+  }
+
+  for (const ruta of rutasOficial) {
+    if (!Object.prototype.hasOwnProperty.call(mapaLocal, ruta)) {
+      eliminados.push({ ruta, tamano: mapaOficial[ruta].tamano || 0 });
+    }
+  }
+
+  return { anadidos, modificados, eliminados, sinCambiosCount };
+}
+
+module.exports = {
+  REPOS,
+  PREVIEW_WORKFLOW_YML,
+  OFICIAL_WORKFLOW_YML,
+  obtenerToken,
+  guardarToken,
+  obtenerConfigDestino,
+  comprobarConexion,
+  sincronizarWorkflowPreview,
+  prepararYPrevisualizar,
+  prepararYPrevisualizarPreview,
+  ejecutarPublicacion,
+  ejecutarPublicacionPreview,
+  restaurarVersion,
+  restaurarVersionPreview,
+  consultarUltimaEjecucionWorkflow,
+  consultarUltimaReleaseReal,
+  obtenerInventarioOficialVerificado,
+  compararInventariosZip,
+  listarEntradasDesdeZipBuffer,
+  prepararOrigenParaPublicacion,
+  validarYRecogerCarpetaWeb,
+  leerHistorialPublicaciones,
+  crearZipExportacion,
+  subirPaqueteRelease,
+  subirPaqueteReleasePreview,
+  setRequestHandlerForTest
+};
