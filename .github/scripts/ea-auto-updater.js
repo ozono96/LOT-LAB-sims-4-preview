@@ -174,6 +174,141 @@ function extraerPrecioEuroPI(piObj) {
   return { precioNormal: normal, precioPromocional: promo, descuentoPorcentaje: pct };
 }
 
+function extraerDatosDeFichaTradicionalRSC(rsc, url = "") {
+  let descripcionLarga = "";
+  const chunksMapa = mapearChunksRSC(rsc);
+  const pdpMatch = rsc.match(/PdpDetailsSection_details-content[^}]*"description":"([^"]+)"/);
+  if (pdpMatch) {
+    descripcionLarga = pdpMatch[1];
+  } else {
+    const matches = [...rsc.matchAll(/"description":"([^"]+)"/g)];
+    for (const m of matches) {
+      const txt = m[1];
+      if (txt.length > 80 && !txt.startsWith("SIMS-D2C_") && !txt.startsWith("PDP_") && !txt.includes("LANDING-PAGE")) {
+        descripcionLarga = txt;
+        break;
+      }
+    }
+  }
+  if (descripcionLarga.startsWith("$") && chunksMapa.has(descripcionLarga.toLowerCase())) {
+    descripcionLarga = chunksMapa.get(descripcionLarga.toLowerCase());
+  }
+  if (descripcionLarga) {
+    descripcionLarga = descripcionLarga.replace(/\\n/g, "\n").replace(/\\"/g, '"').trim();
+  }
+
+  // Solo extraer el carrusel propio del producto ("componentName":"screenshots-and-videos"),
+  // evitando los carruseles globales de la landing y recomendaciones de Market Packs (/bundle/).
+  const capturas = [];
+  let idxMedia = 0;
+  while ((idxMedia = rsc.indexOf('"media":', idxMedia + 1)) !== -1) {
+    const endArr = rsc.indexOf("]", idxMedia);
+    if (endArr === -1) continue;
+    const mediaChunk = rsc.substring(idxMedia, endArr + 1);
+    if (!mediaChunk.includes('"screenshots-and-videos"')) continue;
+
+    let pos = 0;
+    while ((pos = mediaChunk.indexOf("{", pos)) !== -1) {
+      const itemObj = extraerObjetoJsonBalanceado(mediaChunk, pos + 1);
+      if (itemObj && itemObj.src && typeof itemObj.src === "string") {
+        const esScreenshot = itemObj.type === "Screenshot" || itemObj.impressionProps?.cmsType === "Screenshot";
+        const u = itemObj.src;
+        if (esScreenshot && u.startsWith("https://") && !u.includes("/bundle/") && !u.includes("i.ytimg.com") && !capturas.includes(u)) {
+          capturas.push(u);
+        }
+      }
+      pos += 1;
+    }
+    if (capturas.length > 0) break;
+  }
+
+  return { descripcionLarga, capturasRemotas: capturas, url };
+}
+
+async function consultarFichaPackTradicionalEA(slug, fetchTextoFn = fetchTexto) {
+  const url = `https://www.ea.com/es/games/the-sims/the-sims-4/buy/addon/${encodeURIComponent(slug)}`;
+  try {
+    const html = await fetchTextoFn(url);
+    const rsc = decodificarRSC(html);
+    const datos = extraerDatosDeFichaTradicionalRSC(rsc, url);
+    return { ok: true, ...datos };
+  } catch (err) {
+    return { ok: false, url, error: err.message };
+  }
+}
+
+function resolverCodigoPackTradicional(pack, packsList, eaPack = {}) {
+  if (pack.codigo) return { codigo: pack.codigo, colision: false };
+  const slug = String(pack.slugEA || eaPack.slug || "");
+  const mSlug = slug.match(/-(ep|gp|sp|tk|fp|bg)(\d{1,3})$/i);
+  const catConf = CATEGORIAS_EA_PACKS.find(c => c.tipo === (pack.tipo || eaPack.tipo));
+  const prefijo = mSlug ? mSlug[1].toUpperCase() : (catConf ? catConf.prefijo : "PK");
+
+  let cand = "";
+  if (mSlug) {
+    cand = `${prefijo}${mSlug[2].padStart(2, "0")}`;
+  } else {
+    let maxN = 0;
+    for (const p of (packsList || [])) {
+      const m = String(p.codigo || "").match(new RegExp(`^${prefijo}(\\d+)$`, "i"));
+      if (m) maxN = Math.max(maxN, parseInt(m[1], 10));
+    }
+    cand = `${prefijo}${String(maxN + 1).padStart(2, "0")}`;
+  }
+
+  const col = (packsList || []).find(o => o !== pack && String(o.codigo || "").toUpperCase() === cand.toUpperCase());
+  if (col) {
+    return { codigo: cand, colision: true, conPackId: col.id };
+  }
+  return { codigo: cand, colision: false };
+}
+
+function resolverVinculacionAutomaticaPack(pack, packsList, eaPack = {}, dbPacks = []) {
+  if (!pack || !pack.id) return { vinculado: false, motivo: "id_invalido" };
+  if (!pack.enlaceFuente && (eaPack.urlFicha || pack.slugEA)) {
+    pack.enlaceFuente = eaPack.urlFicha || `https://www.ea.com/es/games/the-sims/the-sims-4/buy/addon/${encodeURIComponent(pack.slugEA)}`;
+  }
+
+  const resCod = resolverCodigoPackTradicional(pack, packsList, eaPack);
+  if (resCod.colision) {
+    pack.estadoVinculacion = "pendiente";
+    pack.conflictoVinculacion = {
+      motivo: "colision_codigo",
+      codigoCandidato: resCod.codigo,
+      conItemId: resCod.conPackId,
+      detectadoEn: new Date().toISOString()
+    };
+    return { vinculado: false, motivo: "colision_codigo", codigoCandidato: resCod.codigo };
+  }
+  if (!pack.codigo) pack.codigo = resCod.codigo;
+
+  if (!pack.lotlab && Array.isArray(dbPacks) && dbPacks.length > 0) {
+    const nk = normalizarClave(pack.nombreCorto || pack.nombreOficial);
+    const matchDb = dbPacks.find(d =>
+      (d.code && String(d.code).toUpperCase() === String(pack.codigo).toUpperCase())
+      || (nk && normalizarClave(d.name || d.nombre) === nk)
+    );
+    if (matchDb) {
+      pack.lotlab = {
+        nombre: matchDb.name || matchDb.nombre || pack.nombreCorto,
+        codigo: matchDb.code || pack.codigo,
+        tipo: matchDb.tipo || pack.tipo,
+        tieneSolares: Boolean(matchDb.tieneSolares || (matchDb.totalSolares > 0)),
+        totalSolares: Number(matchDb.totalSolares || 0),
+        confianza: 100
+      };
+    }
+  }
+
+  if (pack.codigo && pack.enlaceFuente) {
+    delete pack.conflictoVinculacion;
+    pack.estadoVinculacion = "vinculado";
+    return { vinculado: true, codigo: pack.codigo };
+  }
+  pack.estadoVinculacion = "pendiente";
+  return { vinculado: false, motivo: "datos_incompletos" };
+}
+
 function mapearChunksRSC(rsc) {
   const mapa = new Map();
   const re = /(?:^|\n)([0-9a-f]+):T[0-9a-f]+,/gi;
@@ -505,12 +640,13 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
     if (Array.isArray(ext)) packsOficiales.push(...ext);
   } else {
     for (const cat of CATEGORIAS_EA_PACKS) {
-      for (const pageNum of [1, 2]) {
+      for (const pageNum of [1, 2, 3]) {
         const url = `https://www.ea.com/es/games/the-sims/the-sims-4/store/categories/${cat.slug}?page=${pageNum}`;
         try {
           const html = await fetchTexto(url);
           const rsc = decodificarRSC(html);
           const encontrados = extraerPacksTradicionalesDeRSC(rsc, cat.tipo);
+          if (encontrados.length === 0) break;
           encontrados.forEach(p => {
             if (!packsOficiales.some(x => x.slug.toLowerCase() === p.slug.toLowerCase())) {
               packsOficiales.push(p);
@@ -522,6 +658,19 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
       }
     }
   }
+
+  // Cargar Base Maestra opcional si existe en webRoot/data/database.json para vinculación automática
+  let dbPacks = [];
+  const dbPath = path.join(webRoot, "data", "database.json");
+  if (fs.existsSync(dbPath)) {
+    try {
+      const dbJson = JSON.parse(fs.readFileSync(dbPath, "utf8"));
+      if (Array.isArray(dbJson.packs)) dbPacks = dbJson.packs;
+    } catch (_) {}
+  }
+  const fetchFichaPackFn = typeof opciones._fetchFichaPack === "function"
+    ? opciones._fetchFichaPack
+    : (slug) => consultarFichaPackTradicionalEA(slug);
 
   // Índice de packs existentes sin duplicados
   const mapaPacksExist = new Map();
@@ -547,15 +696,35 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
         ? await descargarRecursoSiNecesario(webRoot, `img/packs/${catConf.carpeta}/portadas/${idNuevo}.webp`, eaPack.fuentePortada, opciones._fetchImagen)
         : null;
 
+      let descLarga = "";
+      let capturasRemotas = Array.isArray(eaPack.capturasRemotas) ? [...eaPack.capturasRemotas] : [];
+      let estadoGaleria = "pendiente_comprobar";
+      if (capturasRemotas.length === 0 && eaPack.slug) {
+        const fichaP = await fetchFichaPackFn(eaPack.slug);
+        if (!fichaP || !fichaP.ok) {
+          estadoGaleria = "error_consulta";
+          if (fichaP?.error) log.packs.errores.push(`PDP pack ${eaPack.slug}: ${fichaP.error}`);
+        } else {
+          descLarga = fichaP.descripcionLarga || "";
+          capturasRemotas = Array.isArray(fichaP.capturasRemotas) ? fichaP.capturasRemotas : [];
+          if (capturasRemotas.length === 0) estadoGaleria = "sin_galeria_ea";
+        }
+      }
+
       const capturasRel = [];
-      for (let i = 0; i < (eaPack.capturasRemotas || []).slice(0, 6).length; i++) {
+      let falloDescargaPack = false;
+      for (let i = 0; i < capturasRemotas.slice(0, 6).length; i++) {
         const capRel = await descargarRecursoSiNecesario(
           webRoot,
           `img/packs/${catConf.carpeta}/galeria/${idNuevo}-cap-${i + 1}.webp`,
-          eaPack.capturasRemotas[i],
+          capturasRemotas[i],
           opciones._fetchImagen
         );
         if (capRel) capturasRel.push(capRel);
+        else falloDescargaPack = true;
+      }
+      if (capturasRemotas.length > 0) {
+        estadoGaleria = falloDescargaPack ? "error_descarga" : "disponible";
       }
 
       const nuevoPack = {
@@ -572,19 +741,23 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
         precioSugerido: typeof eaPack.precioNormal === "number"
           ? (eaPack.precioNormal === 0 ? "Gratis" : `${eaPack.precioNormal.toFixed(2).replace(".", ",")} €`)
           : "",
-        descripcion: eaPack.descripcion || "",
-        descripcionPendienteEA: !eaPack.descripcion,
+        descripcion: descLarga || eaPack.descripcion || "",
+        descripcionLarga: descLarga || eaPack.descripcion || "",
+        descripcionPendienteEA: !(descLarga || eaPack.descripcion),
         portada: portadaRel || "",
         fuentePortada: eaPack.fuentePortada || "",
         capturas: capturasRel,
+        estadoGaleria,
         enlaceFuente: eaPack.urlFicha || "",
         // Nunca rellenar icono con Iconospacksfaltantes: se resuelve dinámicamente por categoría hasta que el CMS suba el icono propio
         icono: "",
+        lotlab: null,
         estadoVinculacion: "pendiente",
         bloqueos: { total: false, campos: {}, imagenes: {} },
         origenAutoEA: true,
         ultimaActualizacionEA: log.ejecutadoEn
       };
+      resolverVinculacionAutomaticaPack(nuevoPack, packsList, eaPack, dbPacks);
       packsList.push(nuevoPack);
       mapaPacksExist.set(`id:${idNuevo}`, nuevoPack);
       mapaPacksExist.set(slugKey, nuevoPack);
@@ -649,21 +822,58 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
         }
       }
 
-      if (Array.isArray(eaPack.capturasRemotas) && eaPack.capturasRemotas.length > 0 && !(blq.total || imgsBlq.capturas)) {
+      const galeriaVaciaPack = !Array.isArray(existente.capturas) || existente.capturas.length === 0;
+      const necesitaFichaPack = (galeriaVaciaPack && existente.estadoGaleria !== "sin_galeria_ea" && !(blq.total || imgsBlq.capturas))
+        || existente.estadoGaleria === "pendiente_comprobar"
+        || existente.estadoGaleria === "error_consulta"
+        || existente.estadoGaleria === "error_descarga";
+      let remCapturas = Array.isArray(eaPack.capturasRemotas) ? [...eaPack.capturasRemotas] : [];
+      if (necesitaFichaPack && remCapturas.length === 0 && (existente.slugEA || eaPack.slug)) {
+        const fichaP = await fetchFichaPackFn(existente.slugEA || eaPack.slug);
+        if (!fichaP || !fichaP.ok) {
+          existente.estadoGaleria = galeriaVaciaPack ? "error_consulta" : "disponible";
+          if (fichaP?.error) log.packs.errores.push(`PDP pack ${existente.slugEA || eaPack.slug}: ${fichaP.error}`);
+        } else {
+          if (fichaP.descripcionLarga && !existente.descripcionLarga && !(blq.total || camposBlq.descripcion)) {
+            existente.descripcionLarga = fichaP.descripcionLarga;
+            mod = true;
+          }
+          remCapturas = Array.isArray(fichaP.capturasRemotas) ? fichaP.capturasRemotas : [];
+          if (remCapturas.length === 0 && galeriaVaciaPack) {
+            existente.estadoGaleria = "sin_galeria_ea";
+          }
+        }
+      }
+
+      if (remCapturas.length > 0 && !(blq.total || imgsBlq.capturas)) {
         const actuales = Array.isArray(existente.capturas) ? [...existente.capturas] : [];
         let capAdded = false;
-        for (let i = 0; i < eaPack.capturasRemotas.slice(0, 6).length; i++) {
-          const targetRel = `img/packs/${carpeta}/galeria/${existente.id}-cap-${actuales.length + 1}.webp`;
-          const saved = await descargarRecursoSiNecesario(webRoot, targetRel, eaPack.capturasRemotas[i], opciones._fetchImagen);
+        let falloDesc = false;
+        for (let i = 0; i < remCapturas.slice(0, 6).length; i++) {
+          const existenteEnPos = actuales[i];
+          if (existenteEnPos && fs.existsSync(path.join(webRoot, existenteEnPos)) && fs.statSync(path.join(webRoot, existenteEnPos)).size > 1000) {
+            continue;
+          }
+          const targetRel = `img/packs/${carpeta}/galeria/${existente.id}-cap-${i + 1}.webp`;
+          const saved = await descargarRecursoSiNecesario(webRoot, targetRel, remCapturas[i], opciones._fetchImagen);
           if (saved && !actuales.includes(saved)) {
             actuales.push(saved);
             capAdded = true;
+          } else if (!saved) {
+            falloDesc = true;
           }
         }
         if (capAdded) {
           existente.capturas = actuales;
           mod = true;
         }
+        existente.estadoGaleria = falloDesc ? "error_descarga" : (actuales.length > 0 ? "disponible" : existente.estadoGaleria);
+      }
+
+      if (!blq.total && (!existente.codigo || existente.estadoVinculacion !== "vinculado")) {
+        const prevEst = existente.estadoVinculacion;
+        resolverVinculacionAutomaticaPack(existente, packsList, eaPack, dbPacks);
+        if (existente.estadoVinculacion !== prevEst) mod = true;
       }
 
       if (mod) {
@@ -940,8 +1150,10 @@ if (require.main === module) {
 module.exports = {
   ejecutarActualizacionAutonomaEA,
   extraerPacksTradicionalesDeRSC,
+  extraerDatosDeFichaTradicionalRSC,
   extraerMarketPacksDeRSC,
   extraerDatosDeFichaMarketRSC,
   resolverVinculacionAutomaticaMarket,
+  resolverVinculacionAutomaticaPack,
   clasificarTipoContenidoMarketplace
 };
