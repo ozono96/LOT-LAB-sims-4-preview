@@ -437,8 +437,10 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
 
       aplicarCampo("nombreOficial", eaPack.nombreOficial);
       aplicarCampo("fechaLanzamiento", eaPack.fechaLanzamiento);
-      aplicarCampo("descripcion", eaPack.descripcion);
-      if (eaPack.descripcion) existente.descripcionPendienteEA = false;
+      if (!existente.descripcion || existente.descripcionPendienteEA) {
+        aplicarCampo("descripcion", eaPack.descripcion);
+        if (eaPack.descripcion) existente.descripcionPendienteEA = false;
+      }
 
       if (typeof eaPack.precioNormal === "number") {
         aplicarCampo("precioNormal", eaPack.precioNormal);
