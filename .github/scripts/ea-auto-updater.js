@@ -174,6 +174,179 @@ function extraerPrecioEuroPI(piObj) {
   return { precioNormal: normal, precioPromocional: promo, descuentoPorcentaje: pct };
 }
 
+function mapearChunksRSC(rsc) {
+  const mapa = new Map();
+  const re = /(?:^|\n)([0-9a-f]+):T[0-9a-f]+,/gi;
+  let m;
+  const entradas = [];
+  while ((m = re.exec(rsc)) !== null) {
+    entradas.push({ id: m[1].toLowerCase(), idx: m.index + m[0].length });
+  }
+  for (let i = 0; i < entradas.length; i++) {
+    const start = entradas[i].idx;
+    const end = i + 1 < entradas.length ? rsc.lastIndexOf("\n", entradas[i + 1].idx) : rsc.length;
+    if (end > start) {
+      mapa.set(`$${entradas[i].id}`, rsc.slice(start, end).trim());
+    }
+  }
+  return mapa;
+}
+
+function extraerBundleIdDeUrl(url) {
+  const m = String(url || "").match(/\/bundle\/(\d+)\//i);
+  return m ? m[1] : null;
+}
+
+function clasificarTipoContenidoMarketplace({ titulo = "", descripcion = "", descripcionLarga = "", caracteristicas = [] } = {}) {
+  const fuentePrincipal = [descripcionLarga, descripcion, Array.isArray(caracteristicas) ? caracteristicas.join(" ") : ""]
+    .filter(Boolean)
+    .join(" ")
+    .trim();
+  const baseTexto = (fuentePrincipal || String(titulo || "")).toLowerCase();
+  if (!baseTexto.trim()) return "";
+
+  const casRegex = /\b(prendas?|guardarropa|vestuario|peinados?|cabello|pelo|maquillaje|labial|pesta[ñn]as|u[ñn]as|manicura|calzado|zapatos?|tacones|botas|zapatillas|pendientes|collares?|pulseras?|anillos?|gafas|ropa|camiseta|pantal[oó]n|falda|vestido|traje|atuendo|jers[eé]is?|jersey|rebeca|sudadera|trenz[ao]s?|coletas?|sombrero|crear un sim|cas|tejidos? transpirables|deportivos?|accesorios?\s+(?:de\s+(?:vestir|moda)|para\s+(?:tus\s+)?sims|cas))\b/gi;
+  const buildRegex = /\b(muebles?|mobiliario|decoraci[oó]n|sillas?|sof[aá]s?|mesas?|camas?|l[aá]mparas?|alfombras?|papel pintado|suelos?|paredes?|estanter[ií]as?|cocinas?|ba[ñn]os?|aseos?|dormitorios?|sal[oó]n|comedor|oficina|chimenea|jarr[oó]n|velas?|macetas?|plantas?|cuadros?|art[ií]culos?\s+de\s+hogar|porche|patio|modo construir(?:\s*\/\s*comprar)?)\b/gi;
+
+  const contarUnicos = (regex, txt) => {
+    const matches = txt.match(regex) || [];
+    return new Set(matches.map(m => m.toLowerCase().trim())).size;
+  };
+
+  const casCount = contarUnicos(casRegex, baseTexto);
+  const buildCount = contarUnicos(buildRegex, baseTexto);
+  const casExplicito = /\b(crear un sim|cas)\b/i.test(baseTexto);
+  const buildExplicito = /\b(modo construir(?:\s*\/\s*comprar)?|construir y comprar)\b/i.test(baseTexto);
+
+  if ((casExplicito && buildExplicito) || (casCount >= 2 && buildCount >= 2)) return "ambos";
+  if (casCount > 0 && buildCount === 0) return "cas";
+  if (buildCount > 0 && casCount === 0) return "construir_comprar";
+  if (casCount > 0 && buildCount > 0) {
+    if (casCount > buildCount) return "cas";
+    if (buildCount > casCount) return "construir_comprar";
+  }
+  return "";
+}
+
+function extraerDatosDeFichaMarketRSC(rsc, url = "") {
+  let descripcionLarga = "";
+  const chunksMapa = mapearChunksRSC(rsc);
+  const pdpMatch = rsc.match(/PdpDetailsSection_details-content[^}]*"description":"([^"]+)"/);
+  if (pdpMatch) {
+    descripcionLarga = pdpMatch[1];
+  } else {
+    const matches = [...rsc.matchAll(/"description":"([^"]+)"/g)];
+    for (const m of matches) {
+      const txt = m[1];
+      if (txt.length > 80 && !txt.startsWith("SIMS-D2C_") && !txt.startsWith("PDP_") && !txt.includes("LANDING-PAGE")) {
+        descripcionLarga = txt;
+        break;
+      }
+    }
+  }
+  if (descripcionLarga.startsWith("$") && chunksMapa.has(descripcionLarga.toLowerCase())) {
+    descripcionLarga = chunksMapa.get(descripcionLarga.toLowerCase());
+  }
+  if (descripcionLarga) {
+    descripcionLarga = descripcionLarga.replace(/\\n/g, "\n").replace(/\\"/g, '"').trim();
+  }
+
+  const bundleImgs = [];
+  let idxMedia = 0;
+  while ((idxMedia = rsc.indexOf('"media":', idxMedia + 1)) !== -1) {
+    const endArr = rsc.indexOf("]", idxMedia);
+    if (endArr === -1) continue;
+    const mediaChunk = rsc.substring(idxMedia, endArr + 1);
+    if (mediaChunk.includes("sims4cdn.ea.com/media/bundle/")) {
+      const srcRegex = /"src":"(https:\/\/sims4cdn\.ea\.com\/media\/bundle\/[^"]+)"/g;
+      let sm;
+      while ((sm = srcRegex.exec(mediaChunk)) !== null) {
+        const u = sm[1];
+        if (!bundleImgs.includes(u) && !u.includes("portrait_image") && !u.includes("web_thumbnails")) {
+          bundleImgs.push(u);
+        }
+      }
+      if (bundleImgs.length > 0) break;
+    }
+  }
+
+  if (bundleImgs.length === 0) {
+    const imgMatches = [...rsc.matchAll(/https:\/\/sims4cdn\.ea\.com\/media\/bundle\/\d+\/[a-f0-9-]+\/[^"'\s\\]+\.(?:png|jpg|jpeg|webp)/g)];
+    for (const m of imgMatches) {
+      const u = m[0];
+      if (!bundleImgs.includes(u) && !u.includes("portrait_image") && !u.includes("web_thumbnails")) {
+        bundleImgs.push(u);
+      }
+    }
+  }
+
+  const bundleId = bundleImgs.map(extraerBundleIdDeUrl).find(Boolean)
+    || extraerBundleIdDeUrl(rsc)
+    || null;
+
+  return { descripcionLarga, imagenesBundle: bundleImgs, bundleId, url };
+}
+
+async function consultarFichaMakerPackEAStandalone(offerId, fetchTextoFn = fetchTexto) {
+  const url = `https://www.ea.com/es/games/the-sims/the-sims-4/buy/maker-packs/${encodeURIComponent(offerId)}`;
+  try {
+    const html = await fetchTextoFn(url);
+    const rsc = decodificarRSC(html);
+    const datos = extraerDatosDeFichaMarketRSC(rsc, url);
+    return { ok: true, ...datos };
+  } catch (err) {
+    return { ok: false, url, error: err.message };
+  }
+}
+
+function resolverVinculacionAutomaticaMarket(item, listaItems, eaM = {}) {
+  if (!item || !item.id || !item.offerId) {
+    if (item) item.estadoVinculacion = "pendiente";
+    return { vinculado: false, motivo: "identificador_incompleto" };
+  }
+  const bundleId = item.bundleId
+    || eaM.bundleId
+    || extraerBundleIdDeUrl(item.fuentePortada || eaM.fuentePortada || "")
+    || null;
+  if (bundleId && !item.bundleId) item.bundleId = bundleId;
+
+  const enlaceFuente = (item.enlaceFuente && String(item.enlaceFuente).trim())
+    || (eaM.enlaceFuente && String(eaM.enlaceFuente).trim())
+    || `https://www.ea.com/es/games/the-sims/the-sims-4/buy/maker-packs/${encodeURIComponent(item.offerId)}`;
+  item.enlaceFuente = enlaceFuente;
+  if (!item.fuenteOficial) item.fuenteOficial = "Electronic Arts — EA Store Maker Packs";
+  if (!item.confianza) item.confianza = "verificada";
+  if (!item.nombreEn) item.nombreEn = String(item.offerId).replace(/_/g, " ");
+  if (!item.clasificacionEA || item.clasificacionEA === "Marketplace") {
+    item.clasificacionEA = "The Sims 4 Marketplace / Maker Pack";
+  }
+  if (!item.clasificacionLotLab) item.clasificacionLotLab = "Maker Pack";
+  if (!item.tipo || item.tipo === "Market Pack") item.tipo = "Maker Pack";
+
+  if (!item.codigo || !item.idPersonalizado) {
+    const cand = bundleId
+      ? `MP-${bundleId}`
+      : `MP-${slugifyId(item.offerId).toUpperCase()}`;
+    const colision = (listaItems || []).find(o => o !== item && (o.codigo === cand || o.idPersonalizado === cand));
+    if (colision) {
+      item.estadoVinculacion = "pendiente";
+      item.conflictoVinculacion = {
+        motivo: "colision_codigo",
+        codigoCandidato: cand,
+        conItemId: colision.id,
+        detectadoEn: new Date().toISOString()
+      };
+      return { vinculado: false, motivo: "colision_codigo", codigoCandidato: cand };
+    }
+    if (!item.codigo) item.codigo = cand;
+    if (!item.idPersonalizado) item.idPersonalizado = cand;
+  }
+
+  delete item.conflictoVinculacion;
+  item.estadoVinculacion = "vinculado";
+  return { vinculado: true, codigo: item.codigo };
+}
+
 function extraerMarketPacksDeRSC(rsc) {
   const prods = [];
   const seen = new Set();
@@ -198,6 +371,7 @@ function extraerMarketPacksDeRSC(rsc) {
           : ((obj.keyArtWideImage && !String(obj.keyArtWideImage).includes("$undefined")) ? obj.keyArtWideImage : "");
         prods.push({
           offerId,
+          bundleId: extraerBundleIdDeUrl(imgUrl),
           tituloOficial: String(obj.title || offerId).trim(),
           creador: String(obj.creator || "").trim(),
           fechaLanzamiento: obj.releaseDate ? String(obj.releaseDate).substring(0, 10) : "",
@@ -205,7 +379,8 @@ function extraerMarketPacksDeRSC(rsc) {
           precioPromocional,
           descuentoPorcentaje: pct,
           descripcion: (obj.description && !String(obj.description).startsWith("$")) ? String(obj.description).trim() : "",
-          fuentePortada: imgUrl
+          fuentePortada: imgUrl,
+          enlaceFuente: `https://www.ea.com/es/games/the-sims/the-sims-4/buy/maker-packs/${encodeURIComponent(offerId)}`
         });
       }
     }
@@ -517,9 +692,15 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
       if (m.offerId) mapaM.set(m.offerId.toLowerCase(), m);
       if (m.id) mapaM.set(m.id.toLowerCase(), m);
     });
+    const fetchFichaFn = typeof opciones._fetchFichaMarket === "function"
+      ? opciones._fetchFichaMarket
+      : (offerId) => consultarFichaMakerPackEAStandalone(offerId);
+
     for (const eaM of (listaEA || [])) {
       const key = (eaM.offerId || eaM.id || "").toLowerCase();
       let ex = key ? mapaM.get(key) : null;
+      const esNuevo = !ex;
+
       if (!ex) {
         const idM = `mp-${slugifyId(eaM.offerId || eaM.tituloOficial)}`;
         const portM = eaM.fuentePortada
@@ -528,12 +709,19 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
         ex = {
           id: idM,
           offerId: eaM.offerId || idM,
+          bundleId: eaM.bundleId || extraerBundleIdDeUrl(eaM.fuentePortada) || null,
           codigo: "",
-          tipo: "Market Pack",
-          clasificacionEA: "Marketplace",
-          tipoContenido: eaM.tipoContenido || "",
+          idPersonalizado: "",
+          tipo: "Maker Pack",
+          clasificacionEA: "The Sims 4 Marketplace / Maker Pack",
+          clasificacionLotLab: "Maker Pack",
+          tipoContenido: eaM.tipoContenido || clasificarTipoContenidoMarketplace({
+            titulo: eaM.tituloOficial || eaM.nombreOficial,
+            descripcion: eaM.descripcion
+          }),
           nombreOficial: eaM.tituloOficial || eaM.nombreOficial || idM,
           nombreCorto: eaM.tituloOficial || eaM.nombreOficial || idM,
+          nombreEn: (eaM.offerId || idM).replace(/_/g, " "),
           creador: eaM.creador || "Oficial",
           fechaLanzamiento: eaM.fechaLanzamiento || "",
           precioNormal: eaM.precioNormal ?? null,
@@ -545,13 +733,23 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
           fechaFinPromo: eaM.fechaFinPromo || null,
           ultimaVerificacionEA: log.ejecutadoEn,
           descripcion: eaM.descripcion || "",
+          descripcionLarga: eaM.descripcionLarga || eaM.descripcion || "",
           portada: portM || "",
+          fuentePortada: eaM.fuentePortada || "",
+          estadoPortada: portM ? "descargada" : "pendiente",
           capturas: [],
+          estadoGaleria: "pendiente_comprobar",
           icono: "",
+          enlaceFuente: eaM.enlaceFuente || `https://www.ea.com/es/games/the-sims/the-sims-4/buy/maker-packs/${encodeURIComponent(eaM.offerId || idM)}`,
+          fuenteOficial: "Electronic Arts — EA Store Maker Packs",
+          confianza: "verificada",
+          lotlab: null,
           estadoVinculacion: "pendiente",
           bloqueos: { total: false, campos: {}, imagenes: {} }
         };
         mItems.unshift(ex);
+        mapaM.set((ex.offerId || "").toLowerCase(), ex);
+        mapaM.set(ex.id.toLowerCase(), ex);
         log.marketplace.nuevos++;
       } else if (!(ex.bloqueos?.total) && !(ex.esGratuito === true || ex.tipoGratuidad === "permanente" || ex.tipoGratuidad === "temporal_promocional")) {
         const camposBlq = ex.bloqueos?.campos || {};
@@ -570,6 +768,101 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
           ex.ofertaVerificada = true;
           ex.fechaFinPromo = eaM.fechaFinPromo || null;
           ex.ultimaVerificacionEA = log.ejecutadoEn;
+        }
+      }
+
+      // Completar ficha individual (galería, descripción larga, bundleId, tipoContenido) cuando falten o estén pendientes
+      const blq = ex.bloqueos || { total: false, campos: {}, imagenes: {} };
+      const imgsBlq = blq.imagenes || {};
+      const galeriaVacia = !Array.isArray(ex.capturas) || ex.capturas.length === 0;
+      const necesitaFicha = esNuevo
+        || (galeriaVacia && ex.estadoGaleria !== "sin_galeria_ea" && !(blq.total || imgsBlq.capturas))
+        || ex.estadoGaleria === "pendiente_comprobar"
+        || ex.estadoGaleria === "error_consulta"
+        || ex.estadoGaleria === "error_descarga"
+        || !ex.enlaceFuente
+        || !ex.bundleId
+        || !ex.descripcionLarga
+        || ex.estadoVinculacion === "pendiente";
+
+      if (necesitaFicha && ex.offerId && !blq.total) {
+        let ficha = null;
+        if (Array.isArray(eaM.imagenesBundle) || eaM.descripcionLarga) {
+          ficha = {
+            ok: true,
+            descripcionLarga: eaM.descripcionLarga || "",
+            imagenesBundle: Array.isArray(eaM.imagenesBundle) ? eaM.imagenesBundle : [],
+            bundleId: eaM.bundleId || extraerBundleIdDeUrl((eaM.imagenesBundle || [])[0] || eaM.fuentePortada || ""),
+            url: eaM.enlaceFuente || ex.enlaceFuente
+          };
+        } else {
+          ficha = await fetchFichaFn(ex.offerId);
+        }
+
+        if (!ficha || !ficha.ok) {
+          ex.estadoGaleria = galeriaVacia ? "error_consulta" : "disponible";
+          if (ficha?.error) log.marketplace.errores.push(`PDP ${ex.offerId}: ${ficha.error}`);
+        } else {
+          if (ficha.bundleId && !ex.bundleId) ex.bundleId = ficha.bundleId;
+          if (ficha.url && !ex.enlaceFuente) ex.enlaceFuente = ficha.url;
+          if (ficha.descripcionLarga && !ex.descripcionLarga && !(blq.campos?.descripcionLarga)) {
+            ex.descripcionLarga = ficha.descripcionLarga;
+          }
+          if (!ex.tipoContenido) {
+            const clas = clasificarTipoContenidoMarketplace({
+              titulo: ex.nombreOficial || ex.nombreCorto,
+              descripcion: ex.descripcion,
+              descripcionLarga: ex.descripcionLarga
+            });
+            if (clas) ex.tipoContenido = clas;
+          }
+
+          if (!(imgsBlq.capturas)) {
+            const urlsGal = Array.isArray(ficha.imagenesBundle) ? ficha.imagenesBundle : [];
+            if (urlsGal.length === 0) {
+              if (galeriaVacia) ex.estadoGaleria = "sin_galeria_ea";
+            } else {
+              const actuales = Array.isArray(ex.capturas) ? [...ex.capturas] : [];
+              const nuevas = [];
+              let falloDescarga = false;
+              for (let i = 0; i < urlsGal.length; i++) {
+                const existenteEnPos = actuales[i];
+                if (existenteEnPos && fs.existsSync(path.join(webRoot, existenteEnPos)) && fs.statSync(path.join(webRoot, existenteEnPos)).size > 1000) {
+                  nuevas.push(existenteEnPos);
+                  continue;
+                }
+                const capRel = await descargarRecursoSiNecesario(
+                  webRoot,
+                  `img/packs/marketplace/galeria/${ex.id}-cap-${i + 1}.webp`,
+                  urlsGal[i],
+                  opciones._fetchImagen
+                );
+                if (capRel) {
+                  nuevas.push(capRel);
+                } else {
+                  falloDescarga = true;
+                }
+              }
+              if (nuevas.length > 0 && JSON.stringify(nuevas) !== JSON.stringify(actuales)) {
+                ex.capturas = nuevas;
+                if (!esNuevo) log.marketplace.actualizados++;
+              }
+              if (falloDescarga) {
+                ex.estadoGaleria = "error_descarga";
+                log.marketplace.errores.push(`Descarga galería incompleta para ${ex.id}`);
+              } else if (nuevas.length > 0) {
+                ex.estadoGaleria = "disponible";
+              }
+            }
+          }
+        }
+      }
+
+      if (!blq.total && ex.estadoVinculacion !== "vinculado") {
+        const prevEstado = ex.estadoVinculacion;
+        resolverVinculacionAutomaticaMarket(ex, mItems, eaM);
+        if (!esNuevo && ex.estadoVinculacion !== prevEstado) {
+          log.marketplace.actualizados++;
         }
       }
       if (ex.estadoPromocion === "oferta_activa") log.marketplace.ofertasActivas++;
@@ -646,5 +939,9 @@ if (require.main === module) {
 
 module.exports = {
   ejecutarActualizacionAutonomaEA,
-  extraerPacksTradicionalesDeRSC
+  extraerPacksTradicionalesDeRSC,
+  extraerMarketPacksDeRSC,
+  extraerDatosDeFichaMarketRSC,
+  resolverVinculacionAutomaticaMarket,
+  clasificarTipoContenidoMarketplace
 };
